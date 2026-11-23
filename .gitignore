@@ -103,3 +103,6 @@ plans/
 
 # Operator-generated image build identity; never publisher metadata.
 /src/purecipher/_build_identity.json
+
+# hypothesis example database (property-based test campaigns)
+.hypothesis/

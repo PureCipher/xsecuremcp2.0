@@ -10,7 +10,7 @@ for validation with Pydantic. It supports:
 - String constraints (minLength, maxLength, pattern)
 - Array constraints (minItems, maxItems, uniqueItems)
 - Object properties with defaults
-- References and recursive schemas
+- References and recursive schemas, including references into arrays
 - Enums and constants
 - Union types
 
@@ -78,6 +78,7 @@ from typing import (
     TypeVar,
     Union,
     cast,
+    get_args,
     get_type_hints,
     overload,
 )
@@ -98,6 +99,8 @@ from pydantic import (
     PlainValidator,
     StringConstraints,
     TypeAdapter,
+    ValidationError,
+    ValidatorFunctionWrapHandler,
     create_model,
     model_validator,
 )
@@ -373,7 +376,7 @@ def json_schema_to_type(
     if schema is True:
         return Any
     if schema is False:
-        return _UnsatisfiableType  # type: ignore[return-value]  # ty:ignore[invalid-return-type]
+        return _UnsatisfiableType  # type: ignore[return-value]  # ty:ignore[invalid-explicit-return]
 
     _check_nesting(schema)
 
@@ -403,7 +406,7 @@ def _convert_normalized(schema: dict[str, Any], name: str | None) -> type:
         # class whose recursive fields still depend on this conversion's namespace.
         for key, cls in conversion.classes.items():
             _classes.put(key, cls, conversion.root_size)
-        return result  # type: ignore[return-value]  # ty:ignore[invalid-return-type]
+        return result  # type: ignore[return-value]  # ty:ignore[invalid-explicit-return]
     finally:
         _conversion.reset(token)
 
@@ -469,7 +472,7 @@ def _resolve_recursive_types(conversion: _Conversion) -> None:
                 field_info.validate_default = True
                 rechecked.add(cls)
             continue
-        dataclass_field = cls.__dataclass_fields__[field_name]  # type: ignore[attr-defined]  # ty:ignore[unresolved-attribute]
+        dataclass_field = cls.__dataclass_fields__[field_name]  # type: ignore[attr-defined]  # ty:ignore[missing-attribute]
         factory = dataclass_field.default_factory
         default = factory() if callable(factory) else dataclass_field.default
         # A `"#"` reference in a nested dataclass stays a forward reference
@@ -542,10 +545,20 @@ def _resolve_ref(ref: str, schemas: Mapping[str, Any]) -> Mapping[str, Any]:
     """Resolve JSON Schema reference to target schema."""
     # Decode the URI fragment before splitting and unescaping JSON Pointer tokens.
     path = unquote(ref).removeprefix("#/").split("/")
-    current = schemas
+    current: Any = schemas
     for part in path:
         part = part.replace("~1", "/").replace("~0", "~")
-        current = current.get(part, {})
+        if isinstance(current, list):
+            if re.fullmatch(r"0|[1-9][0-9]*", part) is None:
+                raise ValueError(f"Invalid array index {part!r} in reference {ref!r}")
+            try:
+                current = current[int(part)]
+            except (IndexError, ValueError) as exc:
+                raise ValueError(
+                    f"Invalid array index {part!r} in reference {ref!r}"
+                ) from exc
+        else:
+            current = current.get(part, {})
     return current
 
 
@@ -843,8 +856,15 @@ def _create_prefix_items_type(
         return list(handler(tuple(value)))
 
     def build_schema(
-        _source: Any, handler: GetCoreSchemaHandler
+        source: Any, handler: GetCoreSchemaHandler
     ) -> core_schema.CoreSchema:
+        # Read the position types back from the annotation rather than this
+        # closure: a recursive `$ref` is a ForwardRef until
+        # `_resolve_recursive_types` evaluates the annotation, and only the
+        # annotation's arguments are evaluated.
+        positions_type, tail_type = get_args(source)
+        resolved_prefix = get_args(positions_type)
+
         def build_positions(json_input: bool) -> core_schema.CoreSchema:
             def item_schema(item: Any) -> core_schema.CoreSchema:
                 converted = handler.generate_schema(item)
@@ -867,11 +887,15 @@ def _create_prefix_items_type(
                     )
                     if preserve_prefix_values
                     else item_schema(position_type),
+                    # A placeholder for a missing position, sliced off after
+                    # validation; never validate it, whatever the enclosing
+                    # model's validate_default says.
                     default=None,
+                    validate_default=False,
                 )
-                for position_type in prefix_types
+                for position_type in resolved_prefix
             ]
-            positions.append(item_schema(item_type))
+            positions.append(item_schema(tail_type))
             return core_schema.tuple_schema(
                 positions,
                 variadic_item_index=len(prefix_types),
@@ -911,7 +935,10 @@ def _create_prefix_items_type(
             result["items"] = False
         return result
 
-    return Annotated[list[Any], GetPydanticSchema(build_schema, build_json_schema)]
+    # The source type carries the position types so recursive references in
+    # them are resolved; validation and the JSON schema come from build_schema.
+    source = tuple[tuple[prefix_types], item_type]  # ty:ignore[invalid-type-form]
+    return Annotated[source, GetPydanticSchema(build_schema, build_json_schema)]
 
 
 def _create_array_type(
@@ -942,7 +969,7 @@ def _create_array_type(
         base = _create_prefix_items_type(prefix_types, item_type, schema)
         if schema.get("uniqueItems") is True:
             return Annotated[
-                base,
+                base,  # ty:ignore[invalid-type-form]
                 BeforeValidator(_validate_unique_items),
                 Field(json_schema_extra={"uniqueItems": True}),
             ]
@@ -1075,7 +1102,7 @@ def _convert_schema(
     if schema is True:
         return Any
     if schema is False:
-        return _UnsatisfiableType  # type: ignore[return-value]  # ty:ignore[invalid-return-type]
+        return _UnsatisfiableType  # type: ignore[return-value]  # ty:ignore[invalid-explicit-return]
 
     if not schema:
         return object
@@ -1346,7 +1373,7 @@ def _create_pydantic_model(
         return existing
     # A recursive reference to a class that is still being built
     if cache_key in conversion.building:
-        return conversion.reference(cache_key)  # type: ignore[return-value]  # ty:ignore[invalid-return-type]
+        return conversion.reference(cache_key)  # type: ignore[return-value]  # ty:ignore[invalid-explicit-return]
 
     conversion.building.add(cache_key)
     enclosing_class_name = conversion.enclosing_class_name
@@ -1448,7 +1475,7 @@ def _create_dataclass(
         return existing
     # A recursive reference to a class that is still being built
     if cache_key in conversion.building:
-        return conversion.reference(cache_key)  # type: ignore[return-value]  # ty:ignore[invalid-return-type]
+        return conversion.reference(cache_key)  # type: ignore[return-value]  # ty:ignore[invalid-explicit-return]
 
     conversion.building.add(cache_key)
     enclosing_class_name = conversion.enclosing_class_name
@@ -1542,18 +1569,51 @@ def _build_dataclass(
     cls = make_dataclass(sanitized_name, fields, kw_only=True)
 
     # Add model validator for defaults
-    @model_validator(mode="before")
+    @model_validator(mode="wrap")
     @classmethod
-    def _apply_defaults(cls, data: Mapping[str, Any]):
-        if isinstance(data, dict):
-            # Omitted fields fall back to the field defaults, which validate
-            # only when valid; object defaults are still merged here.
-            return _merge_defaults(data, original_schema, apply_property_defaults=False)
-        return data
+    def _apply_defaults(cls, data: Any, handler: ValidatorFunctionWrapHandler):
+        if not isinstance(data, dict):
+            return handler(data)
+        # Omitted fields fall back to the field defaults, which validate only
+        # when valid; object defaults are still merged here.
+        merged = _merge_defaults(data, original_schema, apply_property_defaults=False)
+        try:
+            return handler(merged)
+        except ValidationError as e:
+            # `default` is an annotation, not a constraint. When a merged-in
+            # default is what fails, keep the caller's value for that property
+            # and leave every other merge in place. Errors in the caller's own
+            # data are raised as they are, so each level validates at most
+            # twice and only when a default caused the failure.
+            added = _merged_in_paths(merged, data)
+            broken: set[str] = {
+                str(loc[0])
+                for err in e.errors()
+                if (loc := err["loc"]) and any(loc[: len(a)] == a for a in added)
+            }
+            if not broken:
+                raise
+            kept = {k: v for k, v in merged.items() if k not in broken or k in data}
+            for key in broken & data.keys():
+                kept[key] = data[key]
+            return handler(kept)
 
-    cls._apply_defaults = _apply_defaults  # type: ignore[attr-defined]  # ty:ignore[unresolved-attribute]
+    cls._apply_defaults = _apply_defaults  # type: ignore[attr-defined]  # ty:ignore[missing-attribute]
     _conversion.get().unchecked_defaults.extend((cls, f) for f in unchecked)
     return cls
+
+
+def _merged_in_paths(
+    merged: Mapping[str, Any], data: Mapping[str, Any], prefix: tuple = ()
+) -> list[tuple]:
+    """Paths of keys that `_merge_defaults` added to the caller's data."""
+    paths: list[tuple] = []
+    for key, value in merged.items():
+        if key not in data:
+            paths.append((*prefix, key))
+        elif isinstance(value, Mapping) and isinstance(data[key], Mapping):
+            paths.extend(_merged_in_paths(value, data[key], (*prefix, key)))
+    return paths
 
 
 def _merge_defaults(
@@ -1569,8 +1629,8 @@ def _merge_defaults(
         # Start with parent default if available
         if parent_default:
             result = dict(parent_default)
-        # Otherwise use schema default if available
-        elif "default" in schema:
+        # Otherwise use schema default if it is an object to merge
+        elif isinstance(schema.get("default"), Mapping):
             result = dict(schema["default"])
         # Otherwise start empty
         else:
@@ -1617,6 +1677,10 @@ def _merge_defaults(
                 nested_default = parent_default[prop_name]
             elif "default" in prop_schema:
                 nested_default = prop_schema["default"]
+            # `default` is an annotation and need not match the property's
+            # type; only an object default has keys to merge.
+            if not isinstance(nested_default, Mapping):
+                nested_default = None
 
             result[prop_name] = _merge_defaults(
                 result[prop_name],

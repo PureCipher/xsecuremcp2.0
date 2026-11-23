@@ -113,7 +113,7 @@ class MCPConfigTransport(ClientTransport):
             self._request_state_security = _RequestStateSecurity.ephemeral()
 
     @property
-    def legacy_only(self) -> bool:  # ty:ignore[invalid-property-type-override]
+    def legacy_only(self) -> bool:  # ty:ignore[incompatible-property-override]
         """Whether the connected composite resolved to the legacy protocol era.
 
         A single-server config delegates directly to the underlying transport
@@ -361,6 +361,7 @@ class MCPConfigTransport(ClientTransport):
             client_kwargs["forward_incoming_headers"] = (
                 transport_options.forward_incoming_headers
             )
+            client_kwargs["init_timeout"] = transport_options.backend_init_timeout
         if config.timeout is not None:
             timeout = config.timeout / 1000
         client = StatefulProxyClient(

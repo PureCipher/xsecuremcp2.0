@@ -137,7 +137,7 @@ class HTTPBroadcastTransport:
 class AsyncHTTPBroadcastTransport(HTTPBroadcastTransport):
     """Asynchronously deliver signed revocations over hardened HTTP."""
 
-    async def send_revocation(  # ty: ignore[invalid-method-override]
+    async def send_revocation(  # ty: ignore[incompatible-method-override]
         self,
         peer: FederationPeer,
         payload: dict[str, Any],
