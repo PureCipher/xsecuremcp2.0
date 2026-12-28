@@ -19,16 +19,19 @@ from fastmcp import FastMCP
 mcp = FastMCP("MyServer")
 ```
 
-Instructions help clients (and the LLMs behind them) understand what your server does and how to use it effectively.
+A description summarizes your server's purpose in `serverInfo.description`, which clients can use when presenting or selecting servers. Instructions explain how to use the server. Set either or both explicitly:
 
 ```python
 from fastmcp import FastMCP
 
 mcp = FastMCP(
     "DataAnalysis",
+    description="Analyze numerical datasets and compute summary statistics.",
     instructions="Provides tools for analyzing numerical datasets. Start with get_summary() for an overview.",
 )
 ```
+
+The description is included in both initialization and server discovery responses. Descriptions and instructions are independent and default to `None`; FastMCP does not infer them from module docstrings. Each client decides how to display or use this metadata.
 
 ## Components
 
@@ -124,6 +127,10 @@ These parameters control how your server presents itself to clients.
 
 <ParamField body="instructions" type="str | None">
   Description of how to interact with this server. Clients surface these instructions to help LLMs understand the server's purpose and available functionality
+</ParamField>
+
+<ParamField body="description" type="str | None" default="None">
+  A summary of the server's purpose, advertised as `serverInfo.description`. This does not replace or supply `instructions`
 </ParamField>
 
 <ParamField body="version" type="str | int | float | None">
@@ -263,6 +270,24 @@ def forecast(city: str) -> str:
 ```
 
 `cache_scope` controls whether a cached response may be shared across authorization contexts (`"public"`) or reused only within the one that produced it (`"private"`, the default when a TTL is set). A `cache_scope` without a `cache_ttl` does not enable caching and raises at construction.
+
+Individual resource reads can override the server-level `cache_ttl` (which is set in seconds) by returning a `ResourceResult` with explicit `ttl_ms` (in milliseconds) and `cache_scope` fields. Omitted fields inherit the server default independently. A resource handler can set `ttl_ms=0` to mark a specific result as immediately stale, or provide a custom TTL even if the server has no global `cache_ttl` configured. These are client freshness hints and do not disable or affect server-side `ResponseCachingMiddleware`.
+
+```python
+from fastmcp import FastMCP
+from fastmcp.resources import ResourceResult
+
+mcp = FastMCP("DataServer", cache_ttl=3600)
+
+@mcp.resource("data://live-feed")
+def live_feed() -> ResourceResult:
+    # Override server cache_ttl=3600 with per-read ttl_ms=0 (immediately stale)
+    return ResourceResult("live data", ttl_ms=0)
+```
+
+<Warning>
+`cache_scope="public"` permits client caches and proxies to share responses across different users. Never use `"public"` scope for user-specific, sensitive, or session-dependent data.
+</Warning>
 
 The hint is inert on its own: a client only reuses a response if it opts into caching and negotiates the modern protocol. See [Response caching](/clients/client#response-caching) for the client side.
 

@@ -8,7 +8,7 @@ import sys
 import tempfile
 import time
 from collections.abc import AsyncGenerator
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, patch
@@ -484,7 +484,7 @@ def test_mcp_config_file_io_uses_utf8(
     original_write_text = Path.write_text
 
     def strict_read_text(self: Path, *args: Any, **kwargs: Any) -> str:
-        if kwargs.get("encoding") != "utf-8":
+        if kwargs.get("encoding") != "utf-8-sig":
             raise UnicodeDecodeError(
                 "charmap", b"\x9d", 0, 1, "simulated cp1252 default"
             )
@@ -629,6 +629,54 @@ def test_parse_remote_config_with_transport():
     transport = mcp_config.mcpServers["test_server"].to_transport()
     assert isinstance(transport, SSETransport)
     assert transport.url == "http://localhost:8000"
+
+
+@pytest.mark.parametrize(
+    ("entry", "expected"),
+    [
+        ({"type": "sse", "url": "http://localhost:8000/events"}, SSETransport),
+        ({"type": "http", "url": "http://localhost:8000/sse"}, StreamableHttpTransport),
+        (
+            {"type": "streamable-http", "url": "http://localhost:8000/sse"},
+            StreamableHttpTransport,
+        ),
+    ],
+)
+def test_parse_remote_config_with_type(entry: dict[str, str], expected: type):
+    """`type` names the transport of a remote server, as Claude Code and VS Code write it."""
+    mcp_config = MCPConfig.from_dict({"mcpServers": {"test_server": entry}})
+    server = mcp_config.mcpServers["test_server"]
+    assert isinstance(server, RemoteMCPServer)
+    assert type(server.to_transport()) is expected
+
+
+def test_remote_config_transport_takes_precedence_over_type():
+    server = RemoteMCPServer(
+        url="http://localhost:8000/events", transport="http", type="sse"
+    )
+    assert isinstance(server.to_transport(), StreamableHttpTransport)
+
+
+def test_remote_config_unrecognized_type_falls_back_to_url_inference():
+    """A `type` FastMCP has no transport for keeps loading and is inferred from the URL."""
+    mcp_config = MCPConfig.from_dict(
+        {
+            "mcpServers": {
+                "http_server": {
+                    "type": "streamableHttp",
+                    "url": "http://localhost:8000/mcp",
+                },
+                "sse_server": {
+                    "type": "streamableHttp",
+                    "url": "http://localhost:8000/sse",
+                },
+            }
+        }
+    )
+    assert isinstance(
+        mcp_config.mcpServers["http_server"].to_transport(), StreamableHttpTransport
+    )
+    assert isinstance(mcp_config.mcpServers["sse_server"].to_transport(), SSETransport)
 
 
 def test_parse_remote_config_with_url_inference():
@@ -1442,6 +1490,38 @@ async def test_multi_server_clone_does_not_close_original_backends():
         assert result.data == 3
 
     assert len(closed) == 4
+
+
+@pytest.mark.parametrize("closer_connected", [False, True])
+async def test_multi_server_close_leaves_live_clone_backends(closer_connected: bool):
+    """Closing one client of a config leaves a live `new()` clone's backends alone."""
+    closed: list[FastMCPTransport] = []
+    config = MCPConfig(
+        mcpServers={
+            "server1": ClosingInMemoryStdioMCPServer(
+                mcp=_make_add_server(), closed=closed
+            ),
+            "server2": ClosingInMemoryStdioMCPServer(
+                mcp=_make_add_server(), closed=closed
+            ),
+        }
+    )
+
+    original = Client(config)
+    clone = original.new()
+
+    async with AsyncExitStack() as stack:
+        if closer_connected:
+            await stack.enter_async_context(original)
+        async with clone:
+            await original.close()
+
+            # Only the closed client's own backends go, if it had any.
+            assert len(closed) == (2 if closer_connected else 0)
+            result = await clone.call_tool("server1_add", {"a": 1, "b": 2})
+            assert result.data == 3
+
+    assert len(closed) == (4 if closer_connected else 2)
 
 
 async def test_single_server_config_transport():

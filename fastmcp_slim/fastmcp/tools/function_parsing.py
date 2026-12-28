@@ -25,6 +25,7 @@ from fastmcp.utilities.types import (
     Audio,
     File,
     Image,
+    ParameterJsonSchema,
     get_cached_typeadapter,
     is_class_member_of_type,
     replace_type,
@@ -315,7 +316,9 @@ class ParsedFunction:
         wrapper_fn = without_injected_parameters(fn)
 
         input_type_adapter = get_cached_typeadapter(wrapper_fn)
-        raw_input_schema = input_type_adapter.json_schema()
+        raw_input_schema = input_type_adapter.json_schema(
+            schema_generator=ParameterJsonSchema
+        )
 
         input_schema = compress_schema(raw_input_schema, prune_titles=True)
 
@@ -389,7 +392,8 @@ class ParsedFunction:
         # to the wire without touching the output schema.
         output_type = _strip_input_required(output_type)
 
-        if output_type not in (inspect._empty, None, Any, ...):
+        # Resolving a postponed ``-> None`` annotation produces ``type(None)``.
+        if output_type not in (inspect._empty, None, type(None), Any, ...):
             # bytes can't be represented as structured JSON output — skip schema
             if _contains_bytes_type(output_type):
                 output_type = _UnserializableType
