@@ -28,13 +28,21 @@ Example::
 from __future__ import annotations
 
 import time
+from collections.abc import Callable
 from typing import Any
 
+from psycopg import Connection, sql
 from psycopg.types.json import Jsonb
 
-from fastmcp.server.security.storage.pg_pool import connection
+from fastmcp.server.security.storage.backend import LinkedStream
+from fastmcp.server.security.storage.pg_pool import connection, transaction
 
 __all__ = ["PostgresBackend"]
+
+_LINKED_TABLES: dict[LinkedStream, tuple[str, str]] = {
+    "provenance": ("provenance_records", "record_id"),
+    "exchange": ("exchange_entries", "entry_id"),
+}
 
 
 class PostgresBackend:
@@ -53,7 +61,12 @@ class PostgresBackend:
     # ── Schema ────────────────────────────────────────────────────
 
     def _ensure_schema(self) -> None:
-        with connection(self._dsn) as conn:
+        with transaction(self._dsn) as conn:
+            # IF NOT EXISTS does not cover two processes creating the same
+            # table at once, so replicas starting together take turns.
+            conn.execute(
+                "SELECT pg_advisory_xact_lock(hashtextextended('securemcp-schema', 0))"
+            )
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS provenance_records (
@@ -209,6 +222,24 @@ class PostgresBackend:
                     data JSONB NOT NULL,
                     updated_at DOUBLE PRECISION NOT NULL
                 );
+
+            CREATE TABLE IF NOT EXISTS shared_state (
+                namespace TEXT NOT NULL,
+                item_id TEXT NOT NULL,
+                version INTEGER NOT NULL,
+                data JSONB NOT NULL,
+                PRIMARY KEY (namespace, item_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS shared_events (
+                namespace TEXT NOT NULL,
+                item_id TEXT NOT NULL,
+                occurred_at DOUBLE PRECISION NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_shared_events
+                ON shared_events(namespace, item_id, occurred_at);
+            CREATE INDEX IF NOT EXISTS idx_contracts_agent
+                ON contracts(namespace, (data->>'agent_id'));
                 """
             )
 
@@ -695,3 +726,168 @@ class PostgresBackend:
         if row is None:
             return None
         return row[0]
+
+    # ── Shared state ──────────────────────────────────────────────
+
+    def load_shared_state(
+        self, namespace: str, key: str
+    ) -> tuple[int, dict[str, Any]] | None:
+        with connection(self._dsn) as conn:
+            row = conn.execute(
+                "SELECT version, data FROM shared_state "
+                "WHERE namespace = %s AND item_id = %s",
+                (namespace, key),
+            ).fetchone()
+        return (row[0], row[1]) if row else None
+
+    def save_shared_state(
+        self, namespace: str, key: str, data: dict[str, Any], *, expected_version: int
+    ) -> bool:
+        if expected_version == 0:
+            with connection(self._dsn) as conn:
+                cur = conn.execute(
+                    "INSERT INTO shared_state (namespace, item_id, version, data) "
+                    "VALUES (%s, %s, 1, %s) ON CONFLICT (namespace, item_id) DO NOTHING",
+                    (namespace, key, Jsonb(data)),
+                )
+                return cur.rowcount == 1
+        with connection(self._dsn) as conn:
+            cur = conn.execute(
+                "UPDATE shared_state SET version = version + 1, data = %s "
+                "WHERE namespace = %s AND item_id = %s AND version = %s",
+                (Jsonb(data), namespace, key, expected_version),
+            )
+            return cur.rowcount == 1
+
+    def delete_shared_state(self, namespace: str, key: str) -> bool:
+        with connection(self._dsn) as conn:
+            cur = conn.execute(
+                "DELETE FROM shared_state WHERE namespace = %s AND item_id = %s",
+                (namespace, key),
+            )
+            return cur.rowcount == 1
+
+    def touch_shared_state(self, namespace: str, key: str) -> int:
+        with connection(self._dsn) as conn:
+            row = conn.execute(
+                "INSERT INTO shared_state (namespace, item_id, version, data) "
+                "VALUES (%s, %s, 1, %s) ON CONFLICT (namespace, item_id) DO UPDATE "
+                "SET version = shared_state.version + 1 RETURNING version",
+                (namespace, key, Jsonb({})),
+            ).fetchone()
+        assert row is not None
+        return row[0]
+
+    def record_shared_event(
+        self, namespace: str, key: str, window_seconds: float
+    ) -> int:
+        # The database clock keeps the window consistent across hosts.
+        with transaction(self._dsn) as conn:
+            conn.execute(
+                "INSERT INTO shared_events (namespace, item_id, occurred_at) "
+                "VALUES (%s, %s, EXTRACT(EPOCH FROM clock_timestamp()))",
+                (namespace, key),
+            )
+            conn.execute(
+                "DELETE FROM shared_events WHERE namespace = %s AND item_id = %s "
+                "AND occurred_at <= EXTRACT(EPOCH FROM clock_timestamp()) - %s",
+                (namespace, key, window_seconds),
+            )
+            row = conn.execute(
+                "SELECT COUNT(*) FROM shared_events "
+                "WHERE namespace = %s AND item_id = %s",
+                (namespace, key),
+            ).fetchone()
+        assert row is not None
+        return row[0]
+
+    def append_linked(
+        self,
+        stream: LinkedStream,
+        namespace: str,
+        after: int,
+        build: Callable[[list[tuple[int, dict[str, Any]]]], dict[str, Any]],
+    ) -> int:
+        table, id_field = _LINKED_TABLES[stream]
+        with transaction(self._dsn) as conn:
+            # Serializes writers of this stream until the transaction ends, so
+            # two replicas cannot both link to the same head.
+            conn.execute(
+                "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+                (f"{table}:{namespace}",),
+            )
+            data = build(self._select_linked(conn, table, namespace, after))
+            row = conn.execute(
+                sql.SQL(
+                    "INSERT INTO {} (namespace, item_id, data, created_at) "
+                    "VALUES (%s, %s, %s, %s) RETURNING seq"
+                ).format(sql.Identifier(table)),
+                (namespace, data.get(id_field, ""), Jsonb(data), time.time()),
+            ).fetchone()
+        assert row is not None
+        return row[0]
+
+    def load_linked_since(
+        self, stream: LinkedStream, namespace: str, after: int
+    ) -> list[tuple[int, dict[str, Any]]]:
+        with connection(self._dsn) as conn:
+            return self._select_linked(
+                conn, _LINKED_TABLES[stream][0], namespace, after
+            )
+
+    @staticmethod
+    def _select_linked(
+        conn: Connection, table: str, namespace: str, after: int
+    ) -> list[tuple[int, dict[str, Any]]]:
+        cur = conn.execute(
+            sql.SQL(
+                "SELECT seq, data FROM {} WHERE namespace = %s AND seq > %s ORDER BY seq"
+            ).format(sql.Identifier(table)),
+            (namespace, after),
+        )
+        return [(row[0], row[1]) for row in cur.fetchall()]
+
+    def load_contract(self, broker_id: str, contract_id: str) -> dict[str, Any] | None:
+        with connection(self._dsn) as conn:
+            row = conn.execute(
+                "SELECT data FROM contracts WHERE namespace = %s AND item_id = %s",
+                (broker_id, contract_id),
+            ).fetchone()
+        return row[0] if row else None
+
+    def load_agent_contracts(
+        self, broker_id: str, agent_id: str
+    ) -> dict[str, dict[str, Any]]:
+        with connection(self._dsn) as conn:
+            cur = conn.execute(
+                "SELECT item_id, data FROM contracts WHERE namespace = %s "
+                "AND data->>'agent_id' = %s",
+                (broker_id, agent_id),
+            )
+            return {row[0]: row[1] for row in cur.fetchall()}
+
+    def update_contract_if_status(
+        self,
+        broker_id: str,
+        contract_id: str,
+        expected_status: str,
+        data: dict[str, Any],
+    ) -> bool:
+        with connection(self._dsn) as conn:
+            cur = conn.execute(
+                "UPDATE contracts SET data = %s, updated_at = %s "
+                "WHERE namespace = %s AND item_id = %s AND data->>'status' = %s",
+                (Jsonb(data), time.time(), broker_id, contract_id, expected_status),
+            )
+            return cur.rowcount == 1
+
+    def load_baseline(
+        self, analyzer_id: str, actor_id: str, metric_name: str
+    ) -> dict[str, Any] | None:
+        with connection(self._dsn) as conn:
+            row = conn.execute(
+                "SELECT data FROM baselines "
+                "WHERE namespace = %s AND actor_id = %s AND metric_name = %s",
+                (analyzer_id, actor_id, metric_name),
+            ).fetchone()
+        return row[0] if row else None

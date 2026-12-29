@@ -94,6 +94,7 @@ if TYPE_CHECKING:
     from fastmcp.server.security.policy.validator import PolicyValidator
     from fastmcp.server.security.policy.versioning.manager import PolicyVersionManager
     from fastmcp.server.security.provenance.ledger import ProvenanceLedger
+    from fastmcp.server.security.reflexive.analyzer import EscalationEngine
     from fastmcp.server.security.reflexive.introspection import IntrospectionEngine
     from fastmcp.server.security.registry.registry import TrustRegistry
 
@@ -136,6 +137,7 @@ class SecurityAPI:
     federated_consent_graph: FederatedConsentGraph | None = None
     introspection_engine: IntrospectionEngine | None = None
     consent_graph: ConsentGraph | None = None
+    escalation_engine: EscalationEngine | None = None
     _consent_context: Any = field(default=None, repr=False)
     _policy_workbench_store: PolicyWorkbenchStore | None = field(
         default=None,
@@ -204,6 +206,7 @@ class SecurityAPI:
             broker=getattr(ctx, "broker", None),
             federated_consent_graph=getattr(ctx, "federated_consent_graph", None),
             introspection_engine=getattr(ctx, "introspection_engine", None),
+            escalation_engine=getattr(ctx, "escalation_engine", None),
         )
 
     # ── Dashboard ─────────────────────────────────────────────
@@ -2815,6 +2818,16 @@ class SecurityAPI:
             "count": len(entries),
         }
 
+    def reinstate_actor(self, actor_id: str) -> dict[str, Any]:
+        """Lift an actor's behavioral suspension."""
+        if self.escalation_engine is None:
+            return {"error": "Reflexive core not configured", "status": 503}
+
+        return {
+            "actor_id": actor_id,
+            "reinstated": self.escalation_engine.reinstate(actor_id),
+        }
+
     # ── Health ────────────────────────────────────────────────
 
     def get_health(self) -> dict[str, Any]:
@@ -3664,6 +3677,14 @@ def mount_security_routes(
             actor_id = None
         limit = int(request.query_params.get("limit", "100"))
         return JSONResponse(api.get_accountability(actor_id=actor_id, limit=limit))
+
+    @_secured_route(
+        f"{prefix}/reflexive/reinstate/{{actor_id}}",
+        methods=["POST"],
+        capability=SecurityCapability.ADMIN,
+    )
+    async def reflexive_reinstate(request: Request) -> JSONResponse:
+        return JSONResponse(api.reinstate_actor(request.path_params["actor_id"]))
 
     # Health
     @_secured_route(f"{prefix}/health", methods=["GET"])

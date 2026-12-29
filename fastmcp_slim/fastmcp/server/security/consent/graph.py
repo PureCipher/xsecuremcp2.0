@@ -20,7 +20,10 @@ from fastmcp.server.security.consent.models import (
     ConsentStatus,
     NodeType,
 )
-from fastmcp.server.security.storage.backend import StorageBackend
+from fastmcp.server.security.storage.backend import (
+    StorageBackend,
+    shared_backend,
+)
 
 if TYPE_CHECKING:
     from fastmcp.server.security.alerts.bus import SecurityEventBus
@@ -102,6 +105,9 @@ class ConsentGraph:
     ) -> None:
         self.graph_id = graph_id
         self._backend = backend
+        # With a shared backend, revision of the graph held in memory.
+        self._shared = shared_backend(backend)
+        self._revision = 0
         self._event_bus = event_bus
         self._nodes: dict[str, ConsentNode] = {}
         # Edges indexed: source_id → list[ConsentEdge]
@@ -123,7 +129,15 @@ class ConsentGraph:
         """Load graph state from backend and rebuild indices."""
         if self._backend is None:
             return
+        # Read the revision before the data: a write landing in between causes
+        # one redundant reload rather than a missed revocation.
+        self._revision = self._stored_revision()
         data = self._backend.load_consent_graph(self.graph_id)
+        self._nodes.clear()
+        self._edges.clear()
+        self._outgoing.clear()
+        self._incoming.clear()
+        self._groups.clear()
         # Load nodes
         for node_id, node_data in data.get("nodes", {}).items():
             node = _consent_node_from_dict(node_data)
@@ -140,6 +154,28 @@ class ConsentGraph:
         # Load audit log
         self._audit_log = list(data.get("audit_log", []))
 
+    def _stored_revision(self) -> int:
+        """Return the revision last published by any server process."""
+        if self._shared is None:
+            return 0
+        state = self._shared.load_shared_state("consent-revision", self.graph_id)
+        return state[0] if state else 0
+
+    def _sync(self) -> None:
+        """Reload if another server process changed the graph."""
+        if self._shared is not None and self._stored_revision() != self._revision:
+            self._load_from_backend()
+
+    def _publish(self) -> None:
+        """Tell other server processes that the persisted graph changed."""
+        if self._shared is None:
+            return
+        revision = self._shared.touch_shared_state("consent-revision", self.graph_id)
+        # A gap means another process also wrote; leave our revision behind so
+        # the next read reloads.
+        if revision == self._revision + 1:
+            self._revision = revision
+
     def attach_event_bus(self, event_bus: SecurityEventBus | None) -> None:
         """Wire an event bus into this consent graph after construction.
 
@@ -152,6 +188,7 @@ class ConsentGraph:
 
     def add_node(self, node: ConsentNode) -> None:
         """Add a node to the graph."""
+        self._sync()
         self._nodes[node.node_id] = node
         if node.node_type == NodeType.GROUP:
             if node.node_id not in self._groups:
@@ -160,22 +197,27 @@ class ConsentGraph:
             self._backend.save_consent_node(
                 self.graph_id, node.node_id, _consent_node_to_dict(node)
             )
+            self._publish()
 
     def get_node(self, node_id: str) -> ConsentNode | None:
         """Get a node by ID."""
+        self._sync()
         return self._nodes.get(node_id)
 
     def remove_node(self, node_id: str) -> bool:
         """Remove a node and all its edges."""
+        self._sync()
         if node_id not in self._nodes:
             return False
 
         # Remove all outgoing edges
-        for edge in list(self._outgoing.get(node_id, [])):
-            self._remove_edge(edge)
+        removed = list(self._outgoing.get(node_id, []))
         # Remove all incoming edges
-        for edge in list(self._incoming.get(node_id, [])):
+        removed += [e for e in self._incoming.get(node_id, []) if e not in removed]
+        for edge in removed:
             self._remove_edge(edge)
+            if self._backend is not None:
+                self._backend.remove_consent_edge(self.graph_id, edge.edge_id)
 
         # Remove from groups
         for gid, members in self._groups.items():
@@ -193,40 +235,51 @@ class ConsentGraph:
         del self._nodes[node_id]
         if self._backend is not None:
             self._backend.remove_consent_node(self.graph_id, node_id)
+            self._publish()
         return True
 
     @property
     def node_count(self) -> int:
         """Number of nodes in the graph."""
+        self._sync()
         return len(self._nodes)
 
     # ── Group management ─────────────────────────────────────────────
 
     def add_to_group(self, group_id: str, member_id: str) -> None:
         """Add a node to a group."""
+        self._sync()
         self._groups[group_id].add(member_id)
         if self._backend is not None:
             self._backend.save_consent_group(
                 self.graph_id, group_id, sorted(self._groups[group_id])
             )
+            self._publish()
 
     def remove_from_group(self, group_id: str, member_id: str) -> bool:
         """Remove a node from a group."""
+        self._sync()
         if group_id in self._groups:
             self._groups[group_id].discard(member_id)
             if self._backend is not None:
                 self._backend.save_consent_group(
                     self.graph_id, group_id, sorted(self._groups[group_id])
                 )
+                self._publish()
             return True
         return False
 
     def get_group_members(self, group_id: str) -> set[str]:
         """Get all members of a group."""
+        self._sync()
         return set(self._groups.get(group_id, set()))
 
     def get_groups_for_node(self, node_id: str) -> set[str]:
         """Get all groups a node belongs to."""
+        self._sync()
+        return self._groups_containing(node_id)
+
+    def _groups_containing(self, node_id: str) -> set[str]:
         return {gid for gid, members in self._groups.items() if node_id in members}
 
     # ── Consent grant/revoke ─────────────────────────────────────────
@@ -260,6 +313,7 @@ class ConsentGraph:
         Returns:
             The created ConsentEdge.
         """
+        self._sync()
         edge = ConsentEdge(
             source_id=source_id,
             target_id=target_id,
@@ -290,6 +344,7 @@ class ConsentGraph:
         self._audit_log.append(audit_entry)
         if self._backend is not None:
             self._backend.append_consent_audit(self.graph_id, audit_entry)
+            self._publish()
 
         # Emit alert event
         if self._event_bus is not None:
@@ -342,6 +397,7 @@ class ConsentGraph:
         Returns:
             The new delegated edge, or None if delegation is not allowed.
         """
+        self._sync()
         parent = self._edges.get(parent_edge_id)
         if parent is None:
             return None
@@ -394,6 +450,7 @@ class ConsentGraph:
         self._audit_log.append(audit_entry)
         if self._backend is not None:
             self._backend.append_consent_audit(self.graph_id, audit_entry)
+            self._publish()
 
         # Emit alert event
         if self._event_bus is not None:
@@ -424,6 +481,7 @@ class ConsentGraph:
 
     def revoke(self, edge_id: str) -> bool:
         """Revoke a consent edge and all its delegated children."""
+        self._sync()
         edge = self._edges.get(edge_id)
         if edge is None:
             return False
@@ -435,6 +493,7 @@ class ConsentGraph:
             self._backend.save_consent_edge(
                 self.graph_id, edge_id, _consent_edge_to_dict(edge)
             )
+            self._publish()
 
         # Cascade revocation to delegated edges
         for child_edge in list(self._edges.values()):
@@ -449,6 +508,7 @@ class ConsentGraph:
         self._audit_log.append(audit_entry)
         if self._backend is not None:
             self._backend.append_consent_audit(self.graph_id, audit_entry)
+            self._publish()
 
         # Emit alert event
         if self._event_bus is not None:
@@ -480,6 +540,7 @@ class ConsentGraph:
 
         Returns the number of edges revoked.
         """
+        self._sync()
         count = 0
         for edge in list(self._outgoing.get(source_id, [])):
             if edge.target_id == target_id and edge.status == ConsentStatus.ACTIVE:
@@ -500,6 +561,7 @@ class ConsentGraph:
         Returns:
             ConsentDecision with granted status and path.
         """
+        self._sync()
         now = datetime.now(UTC)
 
         # 1. Check direct edges from source to target
@@ -514,7 +576,7 @@ class ConsentGraph:
             )
 
         # 2. Check if target is in a group that has consent
-        for group_id in self.get_groups_for_node(query.target_id):
+        for group_id in self._groups_containing(query.target_id):
             group_edge = self._check_direct(
                 query.source_id, group_id, query.scope, query.context, now
             )
@@ -529,7 +591,7 @@ class ConsentGraph:
                 )
 
         # 3. Check if source is in a group that granted consent to target
-        for group_id in self.get_groups_for_node(query.source_id):
+        for group_id in self._groups_containing(query.source_id):
             group_edge = self._check_direct(
                 group_id, query.target_id, query.scope, query.context, now
             )
@@ -570,23 +632,28 @@ class ConsentGraph:
 
     def get_consents_for(self, target_id: str) -> list[ConsentEdge]:
         """Get all active consent edges targeting a node."""
+        self._sync()
         return [e for e in self._incoming.get(target_id, []) if e.is_valid()]
 
     def get_consents_from(self, source_id: str) -> list[ConsentEdge]:
         """Get all active consent edges from a source node."""
+        self._sync()
         return [e for e in self._outgoing.get(source_id, []) if e.is_valid()]
 
     def get_edge(self, edge_id: str) -> ConsentEdge | None:
         """Get a consent edge by ID."""
+        self._sync()
         return self._edges.get(edge_id)
 
     @property
     def edge_count(self) -> int:
         """Total number of edges in the graph."""
+        self._sync()
         return len(self._edges)
 
     def get_audit_log(self, *, limit: int = 100) -> list[dict[str, Any]]:
         """Get recent audit log entries."""
+        self._sync()
         return list(reversed(self._audit_log[-limit:]))
 
     # ── Internal helpers ─────────────────────────────────────────────

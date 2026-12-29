@@ -37,6 +37,7 @@ from fastmcp.server.security.reflexive.models import (
     ExecutionVerdict,
 )
 from fastmcp.server.security.reflexive.profiles import ActorProfileManager
+from fastmcp.server.security.storage.backend import shared_backend
 from fastmcp.tools.base import Tool, ToolResult
 
 if TYPE_CHECKING:
@@ -87,10 +88,12 @@ class ReflexiveMiddleware(Middleware):
         self.analyzer = analyzer
         self.escalation_engine = escalation_engine or EscalationEngine()
         self.bypass_stdio = bypass_stdio
-        self.profile_manager = profile_manager or ActorProfileManager()
+        self.profile_manager = profile_manager or ActorProfileManager(
+            manager_id=analyzer.analyzer_id, backend=analyzer.backend
+        )
         self.introspection_engine = introspection_engine
         self.throttle_delay_seconds = throttle_delay_seconds
-        self._suspended_actors: set[str] = set()
+        self._shared = shared_backend(analyzer.backend)
         self._call_timestamps: dict[str, list[float]] = defaultdict(list)
 
     def _should_bypass(self) -> bool:
@@ -108,13 +111,22 @@ class ReflexiveMiddleware(Middleware):
 
     def _check_suspended(self, actor_id: str) -> None:
         """Raise if the actor has been suspended."""
-        if actor_id in self._suspended_actors:
+        if self.escalation_engine.is_suspended(actor_id):
             raise PermissionError(
                 f"Agent '{actor_id}' has been suspended due to behavioral drift"
             )
 
-    def _compute_call_rate(self, actor_id: str) -> float:
-        """Compute calls per minute for the actor over the last 60 seconds."""
+    def _record_call(self, actor_id: str) -> float:
+        """Count this call and return the actor's calls in the last 60 seconds.
+
+        With a shared backend the count covers every server process, so
+        spreading calls over replicas does not hide a spike.
+        """
+        if self._shared is not None:
+            return self._shared.record_shared_event(
+                f"call-rate:{self.analyzer.analyzer_id}", actor_id, 60.0
+            )
+        self._call_timestamps[actor_id].append(time.monotonic())
         now = time.monotonic()
         window = 60.0
         timestamps = self._call_timestamps[actor_id]
@@ -124,10 +136,6 @@ class ReflexiveMiddleware(Middleware):
         self._call_timestamps[actor_id] = [t for t in timestamps if t > cutoff]
 
         return len(self._call_timestamps[actor_id])
-
-    def _record_call(self, actor_id: str) -> None:
-        """Record a call timestamp for rate computation."""
-        self._call_timestamps[actor_id].append(time.monotonic())
 
     async def _pre_execution_gate(
         self, actor_id: str, operation: str, resource_id: str = ""
@@ -199,7 +207,9 @@ class ReflexiveMiddleware(Middleware):
                     EscalationAction.SUSPEND_AGENT,
                     EscalationAction.SHUTDOWN,
                 ):
-                    self._suspended_actors.add(event.actor_id)
+                    self.escalation_engine.suspend(
+                        event.actor_id, reason=event.description
+                    )
                     logger.warning(
                         "Actor %s suspended due to escalation rule %s",
                         event.actor_id,
@@ -227,8 +237,7 @@ class ReflexiveMiddleware(Middleware):
         is_new_tool = self.profile_manager.record_tool_access(actor_id, tool_name)
 
         # Record call and compute rate
-        self._record_call(actor_id)
-        call_rate = self._compute_call_rate(actor_id)
+        call_rate = self._record_call(actor_id)
 
         # Observe call frequency
         drift_events = self.analyzer.observe(
@@ -314,8 +323,7 @@ class ReflexiveMiddleware(Middleware):
             actor_id, resource_uri
         )
 
-        self._record_call(actor_id)
-        call_rate = self._compute_call_rate(actor_id)
+        call_rate = self._record_call(actor_id)
         drift_events = self.analyzer.observe(
             actor_id, BehavioralMetric.CALLS_PER_MINUTE.value, call_rate
         )

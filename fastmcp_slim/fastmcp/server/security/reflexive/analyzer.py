@@ -20,7 +20,10 @@ from fastmcp.server.security.reflexive.models import (
     EscalationAction,
     EscalationRule,
 )
-from fastmcp.server.security.storage.backend import StorageBackend
+from fastmcp.server.security.storage.backend import (
+    StorageBackend,
+    shared_backend,
+)
 
 if TYPE_CHECKING:
     from fastmcp.server.security.alerts.bus import SecurityEventBus
@@ -78,6 +81,7 @@ class BehavioralAnalyzer:
     ) -> None:
         self.analyzer_id = analyzer_id
         self._backend = backend
+        self._shared = shared_backend(backend)
         self._event_bus = event_bus
         self._baselines: dict[str, dict[str, BehavioralBaseline]] = defaultdict(dict)
         self._sigma_thresholds = sigma_thresholds or dict(_DEFAULT_SIGMA_THRESHOLDS)
@@ -127,6 +131,18 @@ class BehavioralAnalyzer:
         Returns:
             List of DriftEvent instances if drift was detected.
         """
+        # Learn from what every server process observed, not just this one.
+        if self._shared is not None:
+            from fastmcp.server.security.storage.serialization import (
+                baseline_from_dict,
+            )
+
+            stored = self._shared.load_baseline(self.analyzer_id, actor_id, metric_name)
+            if stored is None:
+                self._baselines[actor_id].pop(metric_name, None)
+            else:
+                self._baselines[actor_id][metric_name] = baseline_from_dict(stored)
+
         # Get or create baseline
         if metric_name not in self._baselines[actor_id]:
             self._baselines[actor_id][metric_name] = BehavioralBaseline(
@@ -366,9 +382,13 @@ class BehavioralAnalyzer:
         else:
             # Remove all baselines for actor from backend
             if self._backend is not None:
-                for m_name in list(self._baselines.get(actor_id, {}).keys()):
-                    self._backend.remove_baseline(self.analyzer_id, actor_id, m_name)
+                self._backend.remove_baseline(self.analyzer_id, actor_id)
             self._baselines.pop(actor_id, None)
+
+    @property
+    def backend(self) -> StorageBackend | None:
+        """The storage backend, if this analyzer persists its state."""
+        return self._backend
 
     # ── Detector management ───────────────────────────────────────────
 
@@ -441,6 +461,7 @@ class EscalationEngine:
     ) -> None:
         self.engine_id = engine_id
         self._backend = backend
+        self._shared = shared_backend(backend)
         self._event_bus = event_bus
         self.rules = list(rules or [])
         self._on_escalation = on_escalation
@@ -449,6 +470,7 @@ class EscalationEngine:
         ] = []
         self._last_trigger: dict[str, datetime] = {}
         self._trigger_counts: dict[str, int] = defaultdict(int)
+        self._suspended_actors: set[str] = set()
 
         # Load persisted escalation history
         if self._backend is not None:
@@ -496,7 +518,12 @@ class EscalationEngine:
 
             # Check threshold count
             key = f"{event.actor_id}:{rule.rule_id}"
-            self._trigger_counts[key] += 1
+            if self._shared is not None:
+                self._trigger_counts[key] = self._shared.touch_shared_state(
+                    f"trigger-count:{self.engine_id}", key
+                )
+            else:
+                self._trigger_counts[key] += 1
             if self._trigger_counts[key] < rule.threshold_count:
                 continue
 
@@ -560,6 +587,50 @@ class EscalationEngine:
         attribute from outside the class.
         """
         self._event_bus = event_bus
+
+    # ── Suspension ────────────────────────────────────────────────────
+
+    @property
+    def _suspension_namespace(self) -> str:
+        return f"suspension:{self.engine_id}"
+
+    def suspend(self, actor_id: str, *, reason: str = "") -> None:
+        """Block an actor until :meth:`reinstate` is called.
+
+        With a shared backend this applies to every server process using it,
+        and outlives restarts.
+        """
+        self._suspended_actors.add(actor_id)
+        if self._shared is not None:
+            self._shared.save_shared_state(
+                self._suspension_namespace,
+                actor_id,
+                {"reason": reason, "suspended_at": datetime.now(UTC).isoformat()},
+                expected_version=0,
+            )
+
+    def is_suspended(self, actor_id: str) -> bool:
+        """Whether the actor is currently suspended."""
+        if self._shared is None:
+            return actor_id in self._suspended_actors
+        state = self._shared.load_shared_state(self._suspension_namespace, actor_id)
+        return state is not None
+
+    def reinstate(self, actor_id: str) -> bool:
+        """Lift a suspension and restart the actor's rule trigger counts.
+
+        Returns True if the actor was suspended.
+        """
+        was_suspended = self.is_suspended(actor_id)
+        self._suspended_actors.discard(actor_id)
+        for rule in self.rules:
+            key = f"{actor_id}:{rule.rule_id}"
+            self._trigger_counts.pop(key, None)
+            if self._shared is not None:
+                self._shared.delete_shared_state(f"trigger-count:{self.engine_id}", key)
+        if self._shared is not None:
+            self._shared.delete_shared_state(self._suspension_namespace, actor_id)
+        return was_suspended
 
     def add_rule(self, rule: EscalationRule) -> None:
         """Add an escalation rule."""

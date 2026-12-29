@@ -7,7 +7,13 @@ This is the default backend when no persistence is configured.
 
 from __future__ import annotations
 
+import copy
+import threading
+import time
+from collections.abc import Callable
 from typing import Any
+
+from fastmcp.server.security.storage.backend import LinkedStream
 
 
 class MemoryBackend:
@@ -46,6 +52,10 @@ class MemoryBackend:
         self._policy_proposals: dict[str, dict[str, dict[str, Any]]] = {}
         # Policy workbench: {policy_set_id: data}
         self._policy_workbench: dict[str, dict[str, Any]] = {}
+        # Cross-component shared state: {(namespace, key): (version, data)}
+        self._shared: dict[tuple[str, str], tuple[int, dict[str, Any]]] = {}
+        self._shared_events: dict[tuple[str, str], list[float]] = {}
+        self._shared_lock = threading.RLock()
 
     # ── Provenance ────────────────────────────────────────────────
 
@@ -288,3 +298,98 @@ class MemoryBackend:
         policy_set_id: str,
     ) -> dict[str, Any] | None:
         return self._policy_workbench.get(policy_set_id)
+
+    # ── Shared state ──────────────────────────────────────────────
+
+    def load_shared_state(
+        self, namespace: str, key: str
+    ) -> tuple[int, dict[str, Any]] | None:
+        with self._shared_lock:
+            return copy.deepcopy(self._shared.get((namespace, key)))
+
+    def save_shared_state(
+        self, namespace: str, key: str, data: dict[str, Any], *, expected_version: int
+    ) -> bool:
+        with self._shared_lock:
+            version = self._shared.get((namespace, key), (0, {}))[0]
+            if version != expected_version:
+                return False
+            self._shared[(namespace, key)] = (version + 1, copy.deepcopy(data))
+            return True
+
+    def delete_shared_state(self, namespace: str, key: str) -> bool:
+        with self._shared_lock:
+            return self._shared.pop((namespace, key), None) is not None
+
+    def touch_shared_state(self, namespace: str, key: str) -> int:
+        with self._shared_lock:
+            version, data = self._shared.get((namespace, key), (0, {}))
+            self._shared[(namespace, key)] = (version + 1, data)
+            return version + 1
+
+    def record_shared_event(
+        self, namespace: str, key: str, window_seconds: float
+    ) -> int:
+        now = time.time()
+        with self._shared_lock:
+            events = self._shared_events.get((namespace, key), [])
+            events = [at for at in events if at > now - window_seconds]
+            events.append(now)
+            self._shared_events[(namespace, key)] = events
+            return len(events)
+
+    def _linked_stream(
+        self, stream: LinkedStream, namespace: str
+    ) -> list[dict[str, Any]]:
+        store = self._provenance if stream == "provenance" else self._exchange
+        return store.setdefault(namespace, [])
+
+    def append_linked(
+        self,
+        stream: LinkedStream,
+        namespace: str,
+        after: int,
+        build: Callable[[list[tuple[int, dict[str, Any]]]], dict[str, Any]],
+    ) -> int:
+        with self._shared_lock:
+            entries = self._linked_stream(stream, namespace)
+            entries.append(build(self.load_linked_since(stream, namespace, after)))
+            return len(entries)
+
+    def load_linked_since(
+        self, stream: LinkedStream, namespace: str, after: int
+    ) -> list[tuple[int, dict[str, Any]]]:
+        with self._shared_lock:
+            entries = self._linked_stream(stream, namespace)
+            return list(enumerate(entries[after:], start=after + 1))
+
+    def load_contract(self, broker_id: str, contract_id: str) -> dict[str, Any] | None:
+        return self._contracts.get(broker_id, {}).get(contract_id)
+
+    def load_agent_contracts(
+        self, broker_id: str, agent_id: str
+    ) -> dict[str, dict[str, Any]]:
+        return {
+            contract_id: data
+            for contract_id, data in self._contracts.get(broker_id, {}).items()
+            if data.get("agent_id") == agent_id
+        }
+
+    def update_contract_if_status(
+        self,
+        broker_id: str,
+        contract_id: str,
+        expected_status: str,
+        data: dict[str, Any],
+    ) -> bool:
+        with self._shared_lock:
+            current = self.load_contract(broker_id, contract_id)
+            if current is None or current.get("status") != expected_status:
+                return False
+            self.save_contract(broker_id, contract_id, data)
+            return True
+
+    def load_baseline(
+        self, analyzer_id: str, actor_id: str, metric_name: str
+    ) -> dict[str, Any] | None:
+        return self._baselines.get(analyzer_id, {}).get(actor_id, {}).get(metric_name)

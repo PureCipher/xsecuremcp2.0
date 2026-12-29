@@ -419,7 +419,9 @@ class IntrospectionConfig:
         )
         from fastmcp.server.security.reflexive.profiles import ActorProfileManager
 
-        pm = profile_manager or ActorProfileManager()
+        pm = profile_manager or ActorProfileManager(
+            manager_id=analyzer.analyzer_id, backend=analyzer.backend
+        )
         return IntrospectionEngine(
             analyzer=analyzer,
             escalation_engine=escalation_engine,

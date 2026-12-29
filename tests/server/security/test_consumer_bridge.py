@@ -1,9 +1,11 @@
 import asyncio
 import json
 
+import httpx2
 import pytest
 from starlette.testclient import TestClient
 
+from fastmcp import FastMCP
 from fastmcp.server.security.outbound import OutboundHTTPResponse
 from purecipher import PureCipherRegistry, consumer_bridge, consumer_runtime
 from tests.server.security.profile_approval_helpers import approve_profile
@@ -28,6 +30,8 @@ def protocol(monkeypatch):
             return OutboundHTTPResponse(204, {}, b"")
         body = json.loads(content)
         calls.append(body)
+        if body["method"] == "server/discover":
+            return OutboundHTTPResponse(400, {}, b"Missing session ID")
         if body["method"] == "notifications/initialized":
             return OutboundHTTPResponse(202, {}, b"")
         if body["method"] == "initialize":
@@ -192,3 +196,166 @@ def test_bridge_decodes_sse_without_exposing_provider_errors():
         consumer_bridge.decode(
             OutboundHTTPResponse(401, {}, b"private-provider-error"), "one"
         )
+
+
+BRIDGE_VALUES = {
+    "MCP_ENDPOINT": "https://upstream.example/mcp",
+    "MCP_ACCESS_TOKEN": "owner-upstream-token",
+    "MCP_ALLOWED_TOOLS": "echo",
+}
+
+
+@pytest.fixture
+def upstream(monkeypatch):
+    """Route the bridge to a real FastMCP server and record its requests."""
+    server = FastMCP("upstream")
+
+    @server.tool
+    def echo(text: str) -> str:
+        return "echo: " + text
+
+    requests = []
+
+    async def run(operation, *, before_send=None):
+        app = server.http_app()
+
+        async def transport(url, *, method, content, headers, **kwargs):
+            requests.append(
+                (method, json.loads(content)["method"] if content else None, headers)
+            )
+            if before_send and (reply := before_send(method, content)):
+                return reply
+            async with httpx2.AsyncClient(
+                transport=httpx2.ASGITransport(app), base_url="http://localhost:8000"
+            ) as client:
+                response = await client.request(
+                    method, "/mcp", content=content, headers=headers
+                )
+            return OutboundHTTPResponse(
+                response.status_code, dict(response.headers), response.content
+            )
+
+        monkeypatch.setattr(consumer_bridge, "async_secure_outbound_request", transport)
+        error = None
+        async with app.router.lifespan_context(app):
+            # Raised outside, so the app's task group does not wrap it.
+            try:
+                async with consumer_bridge.Session(BRIDGE_VALUES) as session:
+                    return await operation(session)
+            except ValueError as exc:
+                error = exc
+        raise error
+
+    return run, requests
+
+
+async def list_and_echo(session):
+    tools = await session.tools()
+    return await session.rpc(
+        "tools/call",
+        {"name": "echo", "arguments": {"text": "hi"}},
+        schema=tools["echo"]["inputSchema"],
+    )
+
+
+async def test_bridge_uses_sessionless_protocol_with_modern_upstream(upstream):
+    run, requests = upstream
+
+    result = await run(list_and_echo)
+
+    assert result["content"][0]["text"] == "echo: hi"
+    assert [name for _, name, _ in requests] == [
+        "server/discover",
+        "tools/list",
+        "tools/call",
+    ]
+    assert all("Mcp-Session-Id" not in headers for _, _, headers in requests)
+
+
+async def test_bridge_falls_back_to_handshake_with_legacy_upstream(upstream):
+    run, requests = upstream
+
+    def refuse_probe(method, content):
+        if method == "POST" and json.loads(content)["method"] == "server/discover":
+            return OutboundHTTPResponse(500, {}, b"unknown method")
+
+    result = await run(list_and_echo, before_send=refuse_probe)
+
+    assert result["content"][0]["text"] == "echo: hi"
+    assert [name for _, name, _ in requests] == [
+        "server/discover",
+        "initialize",
+        "notifications/initialized",
+        "tools/list",
+        "tools/call",
+        None,
+    ]
+    assert requests[-1][0] == "DELETE"
+
+
+def rpc_reply(status, **body):
+    def reply(content):
+        message = {"jsonrpc": "2.0", "id": json.loads(content)["id"], **body}
+        return OutboundHTTPResponse(
+            status, {"content-type": "application/json"}, json.dumps(message).encode()
+        )
+
+    return reply
+
+
+@pytest.mark.parametrize("status", [401, 403])
+async def test_bridge_does_not_retry_a_rejected_credential(upstream, status):
+    run, requests = upstream
+
+    with pytest.raises(ValueError, match="check endpoint, token"):
+        await run(
+            list_and_echo, before_send=lambda *_: OutboundHTTPResponse(status, {}, b"")
+        )
+
+    assert len(requests) == 1
+
+
+async def test_bridge_reports_upstream_with_no_common_version(upstream):
+    run, requests = upstream
+    reply = rpc_reply(
+        400,
+        error={
+            "code": -32022,
+            "message": "Unsupported protocol version",
+            "data": {"supported": ["2099-01-01"], "requested": "2026-07-28"},
+        },
+    )
+
+    with pytest.raises(ValueError, match="compatible MCP version"):
+        await run(list_and_echo, before_send=lambda _, content: reply(content))
+
+    assert len(requests) == 1
+
+
+async def test_bridge_rejects_upstream_requests_for_more_input(upstream):
+    run, _ = upstream
+    reply = rpc_reply(200, result={"resultType": "input_required", "inputRequests": {}})
+
+    def ask(_, content):
+        if json.loads(content)["method"] == "tools/call":
+            return reply(content)
+
+    with pytest.raises(ValueError, match="asked for more input"):
+        await run(list_and_echo, before_send=ask)
+
+
+async def test_bridge_mirrors_annotated_arguments_as_headers(upstream):
+    run, requests = upstream
+    schema = {
+        "type": "object",
+        "properties": {"text": {"type": "string", "x-mcp-header": "Text"}},
+    }
+
+    async def call(session):
+        return await session.rpc(
+            "tools/call", {"name": "echo", "arguments": {"text": "hi"}}, schema=schema
+        )
+
+    await run(call)
+
+    assert requests[-1][2]["Mcp-Param-Text"] == "hi"

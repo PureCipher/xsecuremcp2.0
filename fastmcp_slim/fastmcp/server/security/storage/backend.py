@@ -7,7 +7,11 @@ calling components using the serialization module.
 
 from __future__ import annotations
 
-from typing import Any, Protocol, runtime_checkable
+from collections.abc import Callable
+from typing import Any, Literal, Protocol, runtime_checkable
+
+LinkedStream = Literal["provenance", "exchange"]
+"""Hash-chained, append-only streams that need atomic head-and-append."""
 
 
 @runtime_checkable
@@ -257,3 +261,108 @@ class StorageBackend(Protocol):
             }
         """
         ...
+
+
+@runtime_checkable
+class SharedStateBackend(StorageBackend, Protocol):
+    """A backend that several server processes can enforce from at once.
+
+    MCP 2026-07-28 has no protocol session, so consecutive requests from one
+    client may land on different replicas. These operations let the security
+    layers make each decision from shared state instead of process memory.
+
+    It is a separate protocol so custom ``StorageBackend`` implementations keep
+    working; layers given one of those retain per-process behaviour.
+    """
+
+    # ── Versioned documents and counters ──────────────────────────
+
+    def load_shared_state(
+        self, namespace: str, key: str
+    ) -> tuple[int, dict[str, Any]] | None:
+        """Return ``(version, data)``, or None if the document is absent."""
+        ...
+
+    def save_shared_state(
+        self, namespace: str, key: str, data: dict[str, Any], *, expected_version: int
+    ) -> bool:
+        """Write only if the stored version matches (0 means "absent").
+
+        Returns False, changing nothing, when another writer got there first.
+        """
+        ...
+
+    def delete_shared_state(self, namespace: str, key: str) -> bool:
+        """Delete a document. Returns True if it existed."""
+        ...
+
+    def touch_shared_state(self, namespace: str, key: str) -> int:
+        """Atomically increment a document's version and return it.
+
+        Creates the document at version 1. Usable as a counter or as a
+        change marker for cached data.
+        """
+        ...
+
+    def record_shared_event(
+        self, namespace: str, key: str, window_seconds: float
+    ) -> int:
+        """Record an event now and return the count within the trailing window."""
+        ...
+
+    # ── Hash-chained streams ──────────────────────────────────────
+
+    def append_linked(
+        self,
+        stream: LinkedStream,
+        namespace: str,
+        after: int,
+        build: Callable[[list[tuple[int, dict[str, Any]]]], dict[str, Any]],
+    ) -> int:
+        """Append one entry that links to the current head, atomically.
+
+        ``build`` receives the ``(position, data)`` entries stored after
+        position ``after``, and returns the entry to append. No other
+        ``append_linked`` on the same stream and namespace can interleave.
+        Returns the new entry's position.
+        """
+        ...
+
+    def load_linked_since(
+        self, stream: LinkedStream, namespace: str, after: int
+    ) -> list[tuple[int, dict[str, Any]]]:
+        """Return ``(position, data)`` entries stored after ``after``, in order."""
+        ...
+
+    # ── Targeted reads of mutable state ───────────────────────────
+
+    def load_contract(self, broker_id: str, contract_id: str) -> dict[str, Any] | None:
+        """Load one contract."""
+        ...
+
+    def load_agent_contracts(
+        self, broker_id: str, agent_id: str
+    ) -> dict[str, dict[str, Any]]:
+        """Load one agent's contracts. Returns {contract_id: data}."""
+        ...
+
+    def update_contract_if_status(
+        self,
+        broker_id: str,
+        contract_id: str,
+        expected_status: str,
+        data: dict[str, Any],
+    ) -> bool:
+        """Replace a contract only while its stored status is as expected."""
+        ...
+
+    def load_baseline(
+        self, analyzer_id: str, actor_id: str, metric_name: str
+    ) -> dict[str, Any] | None:
+        """Load one behavioral baseline."""
+        ...
+
+
+def shared_backend(backend: StorageBackend | None) -> SharedStateBackend | None:
+    """Return the backend if it supports cross-process enforcement, else None."""
+    return backend if isinstance(backend, SharedStateBackend) else None

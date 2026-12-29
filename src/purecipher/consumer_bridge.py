@@ -8,6 +8,28 @@ from urllib.parse import urlsplit
 import httpx2
 from jsonschema import validators
 from jsonschema.exceptions import SchemaError, ValidationError
+from mcp.shared.inbound import (
+    MCP_METHOD_HEADER,
+    MCP_NAME_HEADER,
+    MCP_PROTOCOL_VERSION_HEADER,
+    NAME_BEARING_METHODS,
+    encode_header_value,
+    find_invalid_x_mcp_header,
+    mcp_param_headers,
+    x_mcp_header_map,
+)
+from mcp_types import (
+    CLIENT_CAPABILITIES_META_KEY,
+    CLIENT_INFO_META_KEY,
+    PROTOCOL_VERSION_META_KEY,
+    UNSUPPORTED_PROTOCOL_VERSION,
+)
+from mcp_types.version import (
+    HANDSHAKE_PROTOCOL_VERSIONS,
+    LATEST_HANDSHAKE_VERSION,
+    LATEST_MODERN_VERSION,
+    MODERN_PROTOCOL_VERSIONS,
+)
 from referencing import Registry
 
 from fastmcp.server.security.outbound import (
@@ -33,6 +55,9 @@ PRODUCTS = {
     "redis",
     "youtube-transcripts",
 }
+
+
+CLIENT_INFO = {"name": "PureCipherConsumerConnector", "version": "1.0"}
 
 
 def settings(values):
@@ -71,42 +96,59 @@ def settings(values):
     )
 
 
+def decode_message(response, request_id):
+    """Return the JSON-RPC reply to a request, or None if there is not one."""
+    content_type = response.headers.get("content-type", "")
+    try:
+        if "text/event-stream" in content_type:
+            messages = []
+            for event in response.content.decode().replace("\r\n", "\n").split("\n\n"):
+                data = "\n".join(
+                    line[5:].lstrip()
+                    for line in event.splitlines()
+                    if line.startswith("data:")
+                )
+                if data:
+                    messages.append(json.loads(data))
+        else:
+            messages = [json.loads(response.content)]
+    except ValueError:
+        return None
+    return next(
+        (
+            m
+            for m in messages
+            if isinstance(m, dict)
+            and m.get("id") == request_id
+            and m.get("jsonrpc") == "2.0"
+        ),
+        None,
+    )
+
+
 def decode(response, request_id):
     if response.status_code != 200:
         raise ValueError(
             "Upstream MCP request failed; check endpoint, token and permissions"
         )
-    content_type = response.headers.get("content-type", "")
-    if "text/event-stream" in content_type:
-        messages = []
-        for event in response.content.decode().replace("\r\n", "\n").split("\n\n"):
-            data = "\n".join(
-                line[5:].lstrip()
-                for line in event.splitlines()
-                if line.startswith("data:")
-            )
-            if data:
-                messages.append(json.loads(data))
-    else:
-        messages = [json.loads(response.content)]
-    result = next(
-        (m for m in messages if isinstance(m, dict) and m.get("id") == request_id), None
-    )
-    if (
-        not result
-        or result.get("jsonrpc") != "2.0"
-        or "error" in result
-        or not isinstance(result.get("result"), dict)
-    ):
+    message = decode_message(response, request_id)
+    if not message or "error" in message or not isinstance(message.get("result"), dict):
         raise ValueError("Upstream did not return a valid MCP result")
-    return result["result"]
+    return message["result"]
 
 
 class Session:
+    """One operation against an upstream, on whichever protocol era it speaks.
+
+    The sessionless 2026-07-28 protocol is tried first. Upstreams that do not
+    support it get the ``initialize`` handshake instead.
+    """
+
     def __init__(self, values):
         self.endpoint, self.headers, self.allowed = settings(values)
+        self.modern_version = None
 
-    async def rpc(self, method, params=None):
+    async def send(self, method, params, headers):
         request_id = uuid.uuid4().hex
         response = await async_secure_outbound_request(
             self.endpoint,
@@ -116,34 +158,115 @@ class Session:
                     "jsonrpc": "2.0",
                     "id": request_id,
                     "method": method,
-                    "params": params or {},
+                    "params": params,
                 }
             ).encode(),
-            headers=self.headers,
+            headers=headers,
             timeout=20,
             max_response_bytes=2 * 1024 * 1024,
         )
-        session_id = response.headers.get("mcp-session-id")
-        if session_id:
-            if len(session_id) > 512 or any(
-                ord(c) < 33 or ord(c) > 126 for c in session_id
-            ):
-                raise ValueError("Invalid upstream session identifier")
-            self.headers["Mcp-Session-Id"] = session_id
+        return response, request_id
+
+    async def send_modern(self, version, method, params, schema=None):
+        """Send a self-contained request carrying its own protocol envelope."""
+        headers = {
+            **self.headers,
+            MCP_PROTOCOL_VERSION_HEADER: version,
+            MCP_METHOD_HEADER: method,
+        }
+        if method in NAME_BEARING_METHODS:
+            headers[MCP_NAME_HEADER] = encode_header_value(
+                params[NAME_BEARING_METHODS[method]]
+            )
+        if schema is not None:
+            headers |= mcp_param_headers(
+                x_mcp_header_map(schema), params.get("arguments", {})
+            )
+        meta = {
+            PROTOCOL_VERSION_META_KEY: version,
+            CLIENT_INFO_META_KEY: CLIENT_INFO,
+            CLIENT_CAPABILITIES_META_KEY: {},
+        }
+        return await self.send(method, {**params, "_meta": meta}, headers)
+
+    async def rpc(self, method, params=None, *, schema=None):
+        params = params or {}
+        if self.modern_version:
+            response, request_id = await self.send_modern(
+                self.modern_version, method, params, schema
+            )
+        else:
+            response, request_id = await self.send(method, params, self.headers)
+            session_id = response.headers.get("mcp-session-id")
+            if session_id:
+                if len(session_id) > 512 or any(
+                    ord(c) < 33 or ord(c) > 126 for c in session_id
+                ):
+                    raise ValueError("Invalid upstream session identifier")
+                self.headers["Mcp-Session-Id"] = session_id
         result = decode(response, request_id)
+        if result.get("resultType", "complete") != "complete":
+            raise ValueError(
+                "Upstream tool asked for more input, which this connection "
+                "does not support"
+            )
         if method == "tools/call" and result.get("isError"):
             raise ValueError(
                 "Upstream tool reported an error; check its inputs and permissions"
             )
         return result
 
+    async def discover(self):
+        """Return the sessionless version to use, or None to use a handshake."""
+        version = LATEST_MODERN_VERSION
+        for _ in range(2):
+            response, request_id = await self.send_modern(
+                version, "server/discover", {}
+            )
+            # A rejected credential says nothing about the protocol, so do not
+            # present it again in another form.
+            if response.status_code in {401, 403}:
+                decode(response, request_id)
+            message = decode_message(response, request_id) or {}
+            error = message.get("error")
+            if (
+                isinstance(error, dict)
+                and error.get("code") == UNSUPPORTED_PROTOCOL_VERSION
+            ):
+                data = error.get("data")
+                supported = data.get("supported") if isinstance(data, dict) else None
+            else:
+                result = message.get("result")
+                if response.status_code != 200 or not isinstance(result, dict):
+                    return None
+                supported = result.get("supportedVersions")
+            if not isinstance(supported, list):
+                return None
+            mutual = [v for v in MODERN_PROTOCOL_VERSIONS if v in supported]
+            if mutual and not error:
+                return mutual[-1]
+            if not mutual or mutual[-1] == version:
+                if not any(v in HANDSHAKE_PROTOCOL_VERSIONS for v in supported):
+                    raise ValueError(
+                        "Upstream does not support a compatible MCP version"
+                    )
+                return None
+            version = mutual[-1]
+        return None
+
     async def __aenter__(self):
+        self.modern_version = await self.discover()
+        if not self.modern_version:
+            await self.handshake()
+        return self
+
+    async def handshake(self):
         result = await self.rpc(
             "initialize",
             {
-                "protocolVersion": "2025-03-26",
+                "protocolVersion": LATEST_HANDSHAKE_VERSION,
                 "capabilities": {},
-                "clientInfo": {"name": "PureCipherConsumerConnector", "version": "1.0"},
+                "clientInfo": CLIENT_INFO,
             },
         )
         version = result.get("protocolVersion", "")
@@ -161,7 +284,6 @@ class Session:
         )
         if response.status_code not in {200, 202, 204}:
             raise ValueError("Upstream initialization failed")
-        return self
 
     async def __aexit__(self, *args):
         if "Mcp-Session-Id" in self.headers:
@@ -210,6 +332,10 @@ class Session:
                                 check(v, depth + 1)
 
                     check(schema)
+                    if self.modern_version and find_invalid_x_mcp_header(schema):
+                        raise ValueError(
+                            "Upstream returned an invalid header annotation"
+                        )
                     try:
                         validators.validator_for(schema).check_schema(schema)
                     except SchemaError:
@@ -332,7 +458,9 @@ async def call_approved(registry, ctx, tool_name: str, arguments: dict) -> dict:
         ):
             raise ValueError("Connection changed or was disconnected")
         return await session.rpc(
-            "tools/call", {"name": tool_name, "arguments": arguments}
+            "tools/call",
+            {"name": tool_name, "arguments": arguments},
+            schema=schema,
         )
 
 

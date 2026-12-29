@@ -337,3 +337,57 @@ def test_stateful_session_does_not_keep_access_after_deactivation(monkeypatch):
             ).status_code
             == 403
         )
+
+
+def test_profile_supports_sessionless_protocol(monkeypatch):
+    app = registry()
+
+    @app.tool
+    def echo() -> str:
+        return "ok"
+
+    @app.tool
+    def hidden() -> str:
+        return "secret"
+
+    version = "2026-07-28"
+
+    with TestClient(app.http_app()) as client:
+        login(client)
+        profile, record = setup(app, client, monkeypatch)
+
+        def send(method, **params):
+            headers = {
+                "Authorization": "Bearer " + record["token"],
+                "Accept": "application/json, text/event-stream",
+                "MCP-Protocol-Version": version,
+                "Mcp-Method": method,
+            }
+            if "name" in params:
+                headers["Mcp-Name"] = params["name"]
+            meta = {
+                "io.modelcontextprotocol/protocolVersion": version,
+                "io.modelcontextprotocol/clientInfo": {"name": "t", "version": "1"},
+                "io.modelcontextprotocol/clientCapabilities": {},
+            }
+            response = client.post(
+                "/mcp/profiles/" + profile["id"],
+                headers=headers,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": method,
+                    "params": {**params, "_meta": meta},
+                },
+            )
+            assert "mcp-session-id" not in response.headers
+            return response.json()
+
+        discovered = send("server/discover")["result"]
+        assert discovered["supportedVersions"] == [version]
+        assert discovered["capabilities"] == {"tools": {"listChanged": False}}
+        assert [t["name"] for t in send("tools/list")["result"]["tools"]] == ["echo"]
+        called = send("tools/call", name="echo", arguments={})["result"]
+        assert called["content"][0]["text"] == "ok"
+        assert "secret" not in str(send("tools/call", name="hidden", arguments={}))
+        assert send("prompts/list")["error"]["code"] == -32601

@@ -2,8 +2,15 @@
 
 from __future__ import annotations
 
+from mcp_types import (
+    METHOD_NOT_FOUND,
+    DiscoverResult,
+    ServerCapabilities,
+    ToolsCapability,
+)
 from starlette.responses import JSONResponse
 
+from fastmcp.exceptions import MCPError
 from fastmcp.server.dependencies import get_http_headers
 from fastmcp.server.middleware import Middleware
 from purecipher.workspace import allowed_profile_tools
@@ -143,15 +150,34 @@ class ProfileToolAccess(Middleware):
             )
         ]
 
+    async def on_discover(self, context, call_next):
+        result = await call_next(context)
+        if self.allowed() is None:
+            return result
+        if isinstance(result, dict):
+            result = DiscoverResult.model_validate(result)
+        # Advertise only what on_message lets a profile use, so clients do not
+        # list prompts or open a change stream just to be refused.
+        return result.model_copy(
+            update={
+                "capabilities": ServerCapabilities(
+                    tools=ToolsCapability(list_changed=False)
+                )
+            }
+        )
+
     async def on_message(self, context, call_next):
         allowed = self.allowed()
         if allowed is not None and context.method not in {
             "tools/call",
             "tools/list",
             "initialize",
+            "server/discover",
             "ping",
             "notifications/initialized",
             "notifications/cancelled",
         }:
-            raise ValueError("Profiles currently permit selected tools only")
+            raise MCPError(
+                METHOD_NOT_FOUND, "Profiles currently permit selected tools only"
+            )
         return await call_next(context)

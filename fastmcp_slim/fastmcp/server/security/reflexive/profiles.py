@@ -18,6 +18,10 @@ from datetime import UTC, datetime
 from typing import Any
 
 from fastmcp.server.security.reflexive.models import DriftEvent, DriftSeverity
+from fastmcp.server.security.storage.backend import (
+    StorageBackend,
+    shared_backend,
+)
 
 # ---------------------------------------------------------------------------
 # Threat score weights (how much each drift severity adds to the score)
@@ -120,6 +124,9 @@ class ActorProfileManager:
         severity_weights: Map of DriftSeverity to score increment.
         decay_rate: Exponential decay rate per second.
         history_size: Max operations kept per actor profile.
+        manager_id: Namespace for shared threat scores.
+        backend: When shared, threat scores accumulate across server
+            processes. Scope and operation history stay per process.
     """
 
     def __init__(
@@ -128,7 +135,11 @@ class ActorProfileManager:
         severity_weights: dict[DriftSeverity, float] | None = None,
         decay_rate: float = DEFAULT_DECAY_RATE,
         history_size: int = 500,
+        manager_id: str = "default",
+        backend: StorageBackend | None = None,
     ) -> None:
+        self._shared = shared_backend(backend)
+        self._score_namespace = f"threat-score:{manager_id}"
         self._profiles: dict[str, ActorProfile] = {}
         self._severity_weights = severity_weights or dict(DEFAULT_SEVERITY_WEIGHTS)
         self._decay_rate = decay_rate
@@ -207,6 +218,8 @@ class ActorProfileManager:
         profile = self.get_or_create(actor_id)
         profile.drift_events.append(event)
         weight = self._severity_weights.get(event.severity, 0.0)
+        if self._shared is not None:
+            self._add_shared_score(actor_id, weight)
         # Apply decay to existing score first, then add new weight
         now = time.monotonic()
         elapsed = now - profile.last_score_update
@@ -215,11 +228,36 @@ class ActorProfileManager:
         )
         profile.last_score_update = now
 
+    def _shared_score(self, actor_id: str) -> tuple[int, float]:
+        """Return the stored version and the score decayed to now."""
+        assert self._shared is not None
+        state = self._shared.load_shared_state(self._score_namespace, actor_id)
+        if state is None:
+            return 0, 0.0
+        version, data = state
+        # Wall clock, because monotonic clocks differ between processes.
+        elapsed = max(0.0, time.time() - data["updated_at"])
+        return version, data["score"] * _decay(elapsed, self._decay_rate)
+
+    def _add_shared_score(self, actor_id: str, weight: float) -> None:
+        assert self._shared is not None
+        saved = False
+        while not saved:
+            version, score = self._shared_score(actor_id)
+            saved = self._shared.save_shared_state(
+                self._score_namespace,
+                actor_id,
+                {"score": score + weight, "updated_at": time.time()},
+                expected_version=version,
+            )
+
     def threat_score(self, actor_id: str) -> float:
         """Get the current time-decayed threat score for an actor.
 
         Returns 0.0 if the actor has no profile.
         """
+        if self._shared is not None:
+            return self._shared_score(actor_id)[1]
         profile = self._profiles.get(actor_id)
         if profile is None:
             return 0.0
@@ -256,6 +294,9 @@ class ActorProfileManager:
             actor_id: If provided, reset only this actor.
                 If None, reset all profiles.
         """
+        if self._shared is not None:
+            for known in [actor_id] if actor_id is not None else list(self._profiles):
+                self._shared.delete_shared_state(self._score_namespace, known)
         if actor_id is None:
             self._profiles.clear()
         else:
