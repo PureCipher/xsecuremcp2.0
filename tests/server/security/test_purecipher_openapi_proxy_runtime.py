@@ -14,8 +14,11 @@ import json
 
 import httpx
 import pytest
+from starlette.requests import Request
 
+from fastmcp.server.http import set_http_request
 from purecipher import PureCipherRegistry
+from purecipher.middleware.client_actor import ResolvedPrincipalRequiredError
 
 
 def _spec(server: str = "https://api.demo.example/v1") -> dict:
@@ -291,14 +294,18 @@ class TestRepublishIsIdempotent:
 
 class TestPersistenceReattach:
     def test_reattach_runs_during_init(self, registry_dsn):
-        """A SQLite-backed registry that's restarted should expose its
+        """A PostgreSQL-backed registry that's restarted should expose its
         previously-published OpenAPI tools without the publisher
         having to re-run the publish flow.
 
         We simulate the restart by constructing a *second* registry
-        instance pointing at the same SQLite path. The marketplace
-        rehydrates from disk; ``_reattach_openapi_proxy_tools`` then
+        instance pointing at the same database. The marketplace
+        rehydrates from it; ``_reattach_openapi_proxy_tools`` then
         re-binds the FunctionTools.
+
+        PostgreSQL-backed registries only serve registered clients, so
+        the tools are listed with a client token issued before the
+        restart, and an anonymous listing must still be refused.
         """
         # First boot — publish.
         registry_a = PureCipherRegistry(
@@ -314,8 +321,11 @@ class TestPersistenceReattach:
         registry_a.publish_toolset_as_listings(
             toolset_id, publisher_id="acme", version="1.0.0"
         )
+        token = registry_a.register_client(
+            display_name="Acme Agent", owner_publisher_id="acme"
+        )["secret"]
 
-        # Second boot — same disk, fresh process semantics.
+        # Second boot — same database, fresh process semantics.
         registry_b = PureCipherRegistry(
             signing_secret="proxy-runtime-test-secret",
             enable_contracts=False,
@@ -324,7 +334,16 @@ class TestPersistenceReattach:
         )
 
         async def run() -> list[str]:
-            tools = await registry_b.list_tools()
+            with pytest.raises(ResolvedPrincipalRequiredError):
+                await registry_b.list_tools()
+            request = Request(
+                {
+                    "type": "http",
+                    "headers": [(b"authorization", f"Bearer {token}".encode())],
+                }
+            )
+            with set_http_request(request):
+                tools = await registry_b.list_tools()
             return [t.name for t in tools]
 
         names = asyncio.run(run())
