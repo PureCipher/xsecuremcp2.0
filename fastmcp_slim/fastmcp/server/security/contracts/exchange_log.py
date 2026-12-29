@@ -15,7 +15,10 @@ from datetime import UTC, datetime
 from enum import Enum
 from typing import Any
 
-from fastmcp.server.security.storage.backend import StorageBackend
+from fastmcp.server.security.storage.backend import (
+    StorageBackend,
+    shared_backend,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -112,6 +115,9 @@ class ExchangeLog:
     ) -> None:
         self.log_id = log_id
         self._backend = backend
+        # With a shared backend, position of the last entry held in memory.
+        self._shared = shared_backend(backend)
+        self._position = 0
         self._entries: list[ExchangeLogEntry] = []
         self._session_chains: dict[str, list[ExchangeLogEntry]] = {}
         # Per-session genesis nonce. Mixed with random entropy so an
@@ -137,28 +143,45 @@ class ExchangeLog:
 
     def get_session_genesis(self, session_id: str) -> str | None:
         """Return the per-session genesis nonce (or ``None`` if unused)."""
+        self._sync()
         return self._session_genesis.get(session_id)
 
     def _load_from_backend(self) -> None:
         """Load entries from backend and rebuild session chains."""
+        if self._shared is not None:
+            self._sync()
+            return
         if self._backend is None:
             return
+        self._ingest(
+            list(enumerate(self._backend.load_exchange_entries(self.log_id), 1))
+        )
+
+    def _sync(self) -> None:
+        """Pick up entries other server processes appended to this log."""
+        if self._shared is not None:
+            self._ingest(
+                self._shared.load_linked_since("exchange", self.log_id, self._position)
+            )
+
+    def _ingest(self, entries: list[tuple[int, dict[str, Any]]]) -> None:
+        """Index entries that are already persisted."""
         from fastmcp.server.security.storage.serialization import (
             exchange_entry_from_dict,
         )
 
-        raw_entries = self._backend.load_exchange_entries(self.log_id)
-        for data in raw_entries:
-            entry = exchange_entry_from_dict(data)
-            self._entries.append(entry)
-            self._entry_counter += 1
-            sid = entry.session_id
-            if sid not in self._session_chains:
-                self._session_chains[sid] = []
-                # Recover this session's genesis nonce from the first
-                # persisted entry so verify_chain matches what was written.
-                self._session_genesis[sid] = entry.previous_hash
-            self._session_chains[sid].append(entry)
+        for position, data in entries:
+            self._index(exchange_entry_from_dict(data))
+            self._position = position
+
+    def _index(self, entry: ExchangeLogEntry) -> None:
+        """Add an entry to the in-memory log and its session chain."""
+        self._entries.append(entry)
+        self._entry_counter += 1
+        # Recover this session's genesis nonce from its first entry so
+        # verify_chain matches what was written.
+        self._session_genesis.setdefault(entry.session_id, entry.previous_hash)
+        self._session_chains.setdefault(entry.session_id, []).append(entry)
 
     def record(
         self,
@@ -179,46 +202,56 @@ class ExchangeLog:
             The recorded log entry with computed hashes.
         """
         data = data or {}
-        self._entry_counter += 1
-
         # Compute data hash
         data_canonical = json.dumps(data, sort_keys=True, separators=(",", ":"))
         data_hash = hashlib.sha256(data_canonical.encode("utf-8")).hexdigest()
 
-        # Get previous hash in this session's chain (or this session's
-        # randomized genesis nonce for the very first entry).
-        session_chain = self._session_chains.get(session_id, [])
-        previous_hash = (
-            session_chain[-1].compute_hash()
-            if session_chain
-            else self._get_or_create_session_genesis(session_id)
+        from fastmcp.server.security.storage.serialization import (
+            exchange_entry_to_dict,
         )
 
-        entry = ExchangeLogEntry(
-            entry_id=f"exlog-{self._entry_counter:06d}",
-            session_id=session_id,
-            event_type=event_type,
-            timestamp=datetime.now(UTC),
-            actor_id=actor_id,
-            data=data,
-            data_hash=data_hash,
-            previous_hash=previous_hash,
-        )
-
-        self._entries.append(entry)
-        if session_id not in self._session_chains:
-            self._session_chains[session_id] = []
-        self._session_chains[session_id].append(entry)
-
-        # Persist to backend
-        if self._backend is not None:
-            from fastmcp.server.security.storage.serialization import (
-                exchange_entry_to_dict,
+        def link() -> ExchangeLogEntry:
+            # Previous hash in this session's chain (or this session's
+            # randomized genesis nonce for the very first entry).
+            session_chain = self._session_chains.get(session_id, [])
+            return ExchangeLogEntry(
+                entry_id=f"exlog-{self._entry_counter + 1:06d}",
+                session_id=session_id,
+                event_type=event_type,
+                timestamp=datetime.now(UTC),
+                actor_id=actor_id,
+                data=data,
+                data_hash=data_hash,
+                previous_hash=(
+                    session_chain[-1].compute_hash()
+                    if session_chain
+                    else self._get_or_create_session_genesis(session_id)
+                ),
             )
 
-            self._backend.append_exchange_entry(
-                self.log_id, exchange_entry_to_dict(entry)
+        if self._shared is not None:
+            # Catch up and link inside the backend's transaction, so entries
+            # from several server processes form one chain instead of a fork.
+            built: list[ExchangeLogEntry] = []
+
+            def build(missing: list[tuple[int, dict[str, Any]]]) -> dict[str, Any]:
+                self._ingest(missing)
+                built.append(link())
+                return exchange_entry_to_dict(built[0])
+
+            position = self._shared.append_linked(
+                "exchange", self.log_id, self._position, build
             )
+            entry = built[0]
+            self._index(entry)
+            self._position = position
+        else:
+            entry = link()
+            self._index(entry)
+            if self._backend is not None:
+                self._backend.append_exchange_entry(
+                    self.log_id, exchange_entry_to_dict(entry)
+                )
 
         logger.debug(
             "ExchangeLog: recorded %s for session %s by %s",
@@ -231,10 +264,12 @@ class ExchangeLog:
 
     def get_session_entries(self, session_id: str) -> list[ExchangeLogEntry]:
         """Get all entries for a specific session."""
+        self._sync()
         return list(self._session_chains.get(session_id, []))
 
     def get_all_entries(self) -> list[ExchangeLogEntry]:
         """Get all entries across all sessions."""
+        self._sync()
         return list(self._entries)
 
     def verify_chain(self, session_id: str) -> bool:
@@ -242,6 +277,7 @@ class ExchangeLog:
 
         Returns True if the chain is intact, False if tampered.
         """
+        self._sync()
         chain = self._session_chains.get(session_id, [])
         if not chain:
             return True  # Empty chain is valid
@@ -309,6 +345,7 @@ class ExchangeLog:
             Dictionary with entry count, event list, verification stats,
             and chain integrity status.
         """
+        self._sync()
         chain = self._session_chains.get(session_id, [])
         if not chain:
             return {
@@ -342,9 +379,11 @@ class ExchangeLog:
     @property
     def entry_count(self) -> int:
         """Total number of entries across all sessions."""
+        self._sync()
         return len(self._entries)
 
     @property
     def session_count(self) -> int:
         """Number of distinct sessions."""
+        self._sync()
         return len(self._session_chains)

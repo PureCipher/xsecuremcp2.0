@@ -9,7 +9,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -31,9 +31,17 @@ from fastmcp.server.security.contracts.schema import (
     ContractTerm,
     NegotiationStatus,
 )
-from fastmcp.server.security.storage.backend import StorageBackend
+from fastmcp.server.security.storage.backend import (
+    StorageBackend,
+    shared_backend,
+)
 
 logger = logging.getLogger(__name__)
+
+_PendingEvent = tuple[ExchangeEventType, str, dict[str, Any]]
+"""An exchange log event, ``(type, actor, data)``, held until its round commits."""
+
+_MAX_NEGOTIATION_ATTEMPTS = 5
 
 
 @dataclass
@@ -61,6 +69,48 @@ class NegotiationSession:
     last_activity: datetime = field(default_factory=lambda: datetime.now(UTC))
     status: NegotiationStatus = NegotiationStatus.PENDING
     contract: Contract | None = None
+
+
+def _session_to_dict(session: NegotiationSession) -> dict[str, Any]:
+    from fastmcp.server.security.storage.serialization import (
+        contract_term_to_dict,
+        contract_to_dict,
+    )
+
+    return {
+        "session_id": session.session_id,
+        "agent_id": session.agent_id,
+        "server_id": session.server_id,
+        "current_terms": [contract_term_to_dict(t) for t in session.current_terms],
+        "round_count": session.round_count,
+        "created_at": session.created_at.isoformat(),
+        "last_activity": session.last_activity.isoformat(),
+        "status": session.status.value,
+        "contract": contract_to_dict(session.contract) if session.contract else None,
+    }
+
+
+def _session_from_dict(data: dict[str, Any]) -> NegotiationSession:
+    from fastmcp.server.security.storage.serialization import (
+        contract_from_dict,
+        contract_term_from_dict,
+    )
+
+    return NegotiationSession(
+        session_id=data["session_id"],
+        agent_id=data["agent_id"],
+        server_id=data["server_id"],
+        current_terms=[contract_term_from_dict(t) for t in data["current_terms"]],
+        round_count=data["round_count"],
+        created_at=datetime.fromisoformat(data["created_at"]),
+        last_activity=datetime.fromisoformat(data["last_activity"]),
+        status=NegotiationStatus(data["status"]),
+        contract=contract_from_dict(data["contract"]) if data["contract"] else None,
+    )
+
+
+class _NegotiationConflictError(Exception):
+    """Another server process advanced the session first."""
 
 
 class ContextBroker:
@@ -121,6 +171,7 @@ class ContextBroker:
         self.server_id = server_id
         self.broker_id = broker_id
         self._backend = backend
+        self._shared = shared_backend(backend)
         self.crypto_handler = crypto_handler
         self.agent_registry = agent_registry
         self.exchange_log = exchange_log or ExchangeLog()
@@ -164,10 +215,74 @@ class ContextBroker:
             ContractNegotiationResponse with the outcome.
         """
         async with self._lock:
-            if request.session_id and request.session_id in self._sessions:
-                return await self._continue_negotiation(request)
-            else:
-                return await self._start_negotiation(request)
+            for _ in range(_MAX_NEGOTIATION_ATTEMPTS):
+                version = self._refresh_session(request.session_id)
+                try:
+                    if request.session_id and request.session_id in self._sessions:
+                        return await self._continue_negotiation(request, version)
+                    return await self._start_negotiation(request)
+                except _NegotiationConflictError:
+                    # Nothing was logged or stored; redo the round from the
+                    # state the other process committed.
+                    continue
+        raise RuntimeError(
+            f"Negotiation session {request.session_id} is being changed concurrently"
+        )
+
+    def _refresh_session(self, session_id: str | None) -> int:
+        """Load a session's committed state and return its version."""
+        if self._shared is None or not session_id:
+            return 0
+        state = self._shared.load_shared_state(self._session_namespace, session_id)
+        if state is None:
+            self._sessions.pop(session_id, None)
+            return 0
+        version, data = state
+        self._sessions[session_id] = _session_from_dict(data)
+        return version
+
+    @property
+    def _session_namespace(self) -> str:
+        return f"negotiation:{self.broker_id}"
+
+    def _commit(
+        self,
+        session: NegotiationSession,
+        version: int,
+        events: list[_PendingEvent],
+    ) -> None:
+        """Commit a round, then publish its log events and contract.
+
+        The session write is the commit point: if another process got there
+        first it raises before anything else becomes visible.
+        """
+        if self._shared is not None and not self._shared.save_shared_state(
+            self._session_namespace,
+            session.session_id,
+            _session_to_dict(session),
+            expected_version=version,
+        ):
+            raise _NegotiationConflictError
+        self._sessions[session.session_id] = session
+        if session.contract is not None:
+            self._store_contract(session.contract)
+        for event_type, actor_id, data in events:
+            self.exchange_log.record(
+                session_id=session.session_id,
+                event_type=event_type,
+                actor_id=actor_id,
+                data=data,
+            )
+
+    def _store_contract(self, contract: Contract) -> None:
+        """Hold a contract in memory and persist it."""
+        self._active_contracts[contract.contract_id] = contract
+        if self._backend is not None:
+            from fastmcp.server.security.storage.serialization import contract_to_dict
+
+            self._backend.save_contract(
+                self.broker_id, contract.contract_id, contract_to_dict(contract)
+            )
 
     async def _start_negotiation(
         self, request: ContractNegotiationRequest
@@ -177,25 +292,27 @@ class ContextBroker:
             agent_id=request.agent_id,
             server_id=self.server_id,
         )
-        self._sessions[session.session_id] = session
+        events: list[_PendingEvent] = []
 
         # Log session start
-        self.exchange_log.record(
-            session_id=session.session_id,
-            event_type=ExchangeEventType.SESSION_STARTED,
-            actor_id=self.server_id,
-            data={"agent_id": request.agent_id},
+        events.append(
+            (
+                ExchangeEventType.SESSION_STARTED,
+                self.server_id,
+                {"agent_id": request.agent_id},
+            )
         )
 
         # Log received proposal
-        self.exchange_log.record(
-            session_id=session.session_id,
-            event_type=ExchangeEventType.PROPOSAL_RECEIVED,
-            actor_id=request.agent_id,
-            data={
-                "term_count": len(request.proposed_terms),
-                "request_id": request.request_id,
-            },
+        events.append(
+            (
+                ExchangeEventType.PROPOSAL_RECEIVED,
+                request.agent_id,
+                {
+                    "term_count": len(request.proposed_terms),
+                    "request_id": request.request_id,
+                },
+            )
         )
 
         # Server defaults are mandatory and win any term-id collision with an
@@ -213,12 +330,14 @@ class ContextBroker:
             session.round_count += 1
             session.status = NegotiationStatus.COUNTER
 
-            self.exchange_log.record(
-                session_id=session.session_id,
-                event_type=ExchangeEventType.COUNTER_SENT,
-                actor_id=self.server_id,
-                data={"reasons": rejected_reasons},
+            events.append(
+                (
+                    ExchangeEventType.COUNTER_SENT,
+                    self.server_id,
+                    {"reasons": rejected_reasons},
+                )
             )
+            self._commit(session, 0, events)
 
             return ContractNegotiationResponse(
                 request_id=request.request_id,
@@ -229,17 +348,19 @@ class ContextBroker:
             )
 
         # All terms accepted — create contract
-        contract = await self._create_contract(session, accepted_terms)
+        contract = self._create_contract(session, accepted_terms, events)
         session.current_terms = accepted_terms
         session.contract = contract
         session.status = NegotiationStatus.ACCEPTED
 
-        self.exchange_log.record(
-            session_id=session.session_id,
-            event_type=ExchangeEventType.ACCEPTED,
-            actor_id=self.server_id,
-            data={"contract_id": contract.contract_id},
+        events.append(
+            (
+                ExchangeEventType.ACCEPTED,
+                self.server_id,
+                {"contract_id": contract.contract_id},
+            )
         )
+        self._commit(session, 0, events)
 
         return ContractNegotiationResponse(
             request_id=request.request_id,
@@ -249,10 +370,11 @@ class ContextBroker:
         )
 
     async def _continue_negotiation(
-        self, request: ContractNegotiationRequest
+        self, request: ContractNegotiationRequest, version: int
     ) -> ContractNegotiationResponse:
         """Continue an existing negotiation session."""
-        session = self._sessions[request.session_id]
+        session = replace(self._sessions[request.session_id])
+        events: list[_PendingEvent] = []
 
         if request.agent_id != session.agent_id:
             return ContractNegotiationResponse(
@@ -273,11 +395,16 @@ class ContextBroker:
                     status=NegotiationStatus.REJECTED,
                     reason="Accepted negotiation session has no contract",
                 )
+            contract = self.get_contract(session.contract.contract_id)
+            if contract is None:
+                # The process that accepted stopped before storing it.
+                contract = session.contract
+                self._store_contract(contract)
             return ContractNegotiationResponse(
                 request_id=request.request_id,
                 session_id=session.session_id,
                 status=NegotiationStatus.ACCEPTED,
-                contract=session.contract,
+                contract=contract,
             )
 
         if session.status == NegotiationStatus.REJECTED:
@@ -292,6 +419,7 @@ class ContextBroker:
         elapsed = datetime.now(UTC) - session.last_activity
         if elapsed > self.session_timeout:
             session.status = NegotiationStatus.REJECTED
+            self._commit(session, version, events)
             return ContractNegotiationResponse(
                 request_id=request.request_id,
                 session_id=session.session_id,
@@ -303,12 +431,14 @@ class ContextBroker:
         if session.round_count >= self.max_rounds:
             session.status = NegotiationStatus.REJECTED
 
-            self.exchange_log.record(
-                session_id=session.session_id,
-                event_type=ExchangeEventType.REJECTED,
-                actor_id=self.server_id,
-                data={"reason": "max_rounds_exceeded"},
+            events.append(
+                (
+                    ExchangeEventType.REJECTED,
+                    self.server_id,
+                    {"reason": "max_rounds_exceeded"},
+                )
             )
+            self._commit(session, version, events)
 
             return ContractNegotiationResponse(
                 request_id=request.request_id,
@@ -321,11 +451,12 @@ class ContextBroker:
         session.round_count += 1
 
         # Log the counter-proposal received
-        self.exchange_log.record(
-            session_id=session.session_id,
-            event_type=ExchangeEventType.COUNTER_RECEIVED,
-            actor_id=request.agent_id,
-            data={"round": session.round_count},
+        events.append(
+            (
+                ExchangeEventType.COUNTER_RECEIVED,
+                request.agent_id,
+                {"round": session.round_count},
+            )
         )
 
         # Re-apply server defaults on every round and retain any required term
@@ -344,12 +475,14 @@ class ContextBroker:
             session.current_terms = accepted_terms
             session.status = NegotiationStatus.COUNTER
 
-            self.exchange_log.record(
-                session_id=session.session_id,
-                event_type=ExchangeEventType.COUNTER_SENT,
-                actor_id=self.server_id,
-                data={"reasons": rejected_reasons, "round": session.round_count},
+            events.append(
+                (
+                    ExchangeEventType.COUNTER_SENT,
+                    self.server_id,
+                    {"reasons": rejected_reasons, "round": session.round_count},
+                )
             )
+            self._commit(session, version, events)
 
             return ContractNegotiationResponse(
                 request_id=request.request_id,
@@ -360,17 +493,19 @@ class ContextBroker:
             )
 
         # All accepted
-        contract = await self._create_contract(session, accepted_terms)
+        contract = self._create_contract(session, accepted_terms, events)
         session.current_terms = accepted_terms
         session.contract = contract
         session.status = NegotiationStatus.ACCEPTED
 
-        self.exchange_log.record(
-            session_id=session.session_id,
-            event_type=ExchangeEventType.ACCEPTED,
-            actor_id=self.server_id,
-            data={"contract_id": contract.contract_id},
+        events.append(
+            (
+                ExchangeEventType.ACCEPTED,
+                self.server_id,
+                {"contract_id": contract.contract_id},
+            )
         )
+        self._commit(session, version, events)
 
         return ContractNegotiationResponse(
             request_id=request.request_id,
@@ -431,10 +566,11 @@ class ContextBroker:
             logger.warning("Term evaluator failed", exc_info=True)
             return terms, []
 
-    async def _create_contract(
+    def _create_contract(
         self,
         session: NegotiationSession,
         terms: list[ContractTerm],
+        events: list[_PendingEvent],
     ) -> Contract:
         """Create and optionally sign a contract.
 
@@ -469,25 +605,15 @@ class ContextBroker:
             sig = self.crypto_handler.sign(contract_data, signer_id=self.server_id)
             contract.signatures[self.server_id] = sig.signature
 
-            self.exchange_log.record(
-                session_id=session.session_id,
-                event_type=ExchangeEventType.CONTRACT_SIGNED,
-                actor_id=self.server_id,
-                data={
-                    "contract_id": contract.contract_id,
-                    "digest": compute_digest(contract_data),
-                },
-            )
-
-        # Store as active contract
-        self._active_contracts[contract.contract_id] = contract
-
-        # Persist to backend
-        if self._backend is not None:
-            from fastmcp.server.security.storage.serialization import contract_to_dict
-
-            self._backend.save_contract(
-                self.broker_id, contract.contract_id, contract_to_dict(contract)
+            events.append(
+                (
+                    ExchangeEventType.CONTRACT_SIGNED,
+                    self.server_id,
+                    {
+                        "contract_id": contract.contract_id,
+                        "digest": compute_digest(contract_data),
+                    },
+                )
             )
 
         return contract
@@ -510,7 +636,7 @@ class ContextBroker:
         Returns:
             ``(True, "")`` on success, ``(False, reason)`` on failure.
         """
-        contract = self._active_contracts.get(contract_id)
+        contract = self.get_contract(contract_id)
         if contract is None:
             return False, "Contract not found"
 
@@ -554,6 +680,22 @@ class ContextBroker:
         contract.signatures[agent_id] = agent_signature.signature
         contract.status = ContractStatus.ACTIVE
 
+        if self._shared is not None:
+            from fastmcp.server.security.storage.serialization import contract_to_dict
+
+            # Conditional, so a revocation made meanwhile by another server
+            # process is not overwritten with an active contract.
+            if not self._shared.update_contract_if_status(
+                self.broker_id,
+                contract_id,
+                ContractStatus.PENDING_COUNTERSIGN.value,
+                contract_to_dict(contract),
+            ):
+                self.get_contract(contract_id)
+                return False, "Contract is no longer awaiting countersignature"
+        else:
+            self._store_contract(contract)
+
         self.exchange_log.record(
             session_id=contract.session_id,
             event_type=ExchangeEventType.AGENT_SIGNED,
@@ -563,14 +705,6 @@ class ContextBroker:
                 "digest": compute_digest(contract_data),
             },
         )
-
-        # Persist updated state
-        if self._backend is not None:
-            from fastmcp.server.security.storage.serialization import contract_to_dict
-
-            self._backend.save_contract(
-                self.broker_id, contract_id, contract_to_dict(contract)
-            )
 
         logger.info(
             "Contract %s mutually signed by server %s and agent %s",
@@ -582,14 +716,32 @@ class ContextBroker:
 
     def get_contract(self, contract_id: str) -> Contract | None:
         """Look up an active contract by ID."""
+        if self._shared is not None:
+            from fastmcp.server.security.storage.serialization import contract_from_dict
+
+            data = self._shared.load_contract(self.broker_id, contract_id)
+            if data is None:
+                self._active_contracts.pop(contract_id, None)
+            else:
+                self._active_contracts[contract_id] = contract_from_dict(data)
         return self._active_contracts.get(contract_id)
 
     def get_session(self, session_id: str) -> NegotiationSession | None:
         """Look up a negotiation session."""
+        self._refresh_session(session_id)
         return self._sessions.get(session_id)
 
     def get_active_contracts_for_agent(self, agent_id: str) -> list[Contract]:
         """Get all active (valid) contracts for a specific agent."""
+        if self._shared is not None:
+            from fastmcp.server.security.storage.serialization import contract_from_dict
+
+            stored = self._shared.load_agent_contracts(self.broker_id, agent_id)
+            for contract_id, contract in list(self._active_contracts.items()):
+                if contract.agent_id == agent_id and contract_id not in stored:
+                    del self._active_contracts[contract_id]
+            for contract_id, data in stored.items():
+                self._active_contracts[contract_id] = contract_from_dict(data)
         return [
             c
             for c in self._active_contracts.values()
@@ -601,7 +753,7 @@ class ContextBroker:
 
         Returns True if revoked, False if contract not found.
         """
-        contract = self._active_contracts.get(contract_id)
+        contract = self.get_contract(contract_id)
         if contract is None:
             return False
 

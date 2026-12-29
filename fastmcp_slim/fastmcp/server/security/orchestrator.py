@@ -320,7 +320,9 @@ class SecurityOrchestrator:
                     ActorProfileManager,
                 )
 
-                profile_manager = ActorProfileManager()
+                profile_manager = ActorProfileManager(
+                    manager_id=analyzer.analyzer_id, backend=analyzer.backend
+                )
                 introspection_engine = config.introspection.get_introspection_engine(
                     analyzer=analyzer,
                     escalation_engine=escalation_engine,

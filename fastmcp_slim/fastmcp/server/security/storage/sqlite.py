@@ -20,13 +20,21 @@ import json
 import sqlite3
 import threading
 import time
+from collections.abc import Callable, Generator
 from typing import Any
+
+from fastmcp.server.security.storage.backend import LinkedStream
 
 # Default per-statement wait when another writer holds the SQLite write lock.
 # 5 seconds is generous for the kinds of small INSERT/UPDATE/DELETE statements
 # this backend issues; it keeps async event loops from raising under burst
 # contention while still surfacing real deadlocks within a reasonable window.
 _DEFAULT_BUSY_TIMEOUT_MS = 5_000
+
+_LINKED_TABLES: dict[LinkedStream, tuple[str, str]] = {
+    "provenance": ("provenance_records", "record_id"),
+    "exchange": ("exchange_entries", "entry_id"),
+}
 
 
 class SQLiteBackend:
@@ -267,6 +275,24 @@ class SQLiteBackend:
                 data TEXT NOT NULL,
                 updated_at REAL NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS shared_state (
+                namespace TEXT NOT NULL,
+                item_id TEXT NOT NULL,
+                version INTEGER NOT NULL,
+                data TEXT NOT NULL,
+                PRIMARY KEY (namespace, item_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS shared_events (
+                namespace TEXT NOT NULL,
+                item_id TEXT NOT NULL,
+                occurred_at REAL NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_shared_events
+                ON shared_events(namespace, item_id, occurred_at);
+            CREATE INDEX IF NOT EXISTS idx_contracts_agent
+                ON contracts(namespace, json_extract(data, '$.agent_id'));
         """
         )
         conn.commit()
@@ -778,3 +804,164 @@ class SQLiteBackend:
         if row is None:
             return None
         return json.loads(row[0])
+
+    # ── Shared state ──────────────────────────────────────────────
+
+    def load_shared_state(
+        self, namespace: str, key: str
+    ) -> tuple[int, dict[str, Any]] | None:
+        conn = self._get_conn()
+        row = conn.execute(
+            "SELECT version, data FROM shared_state "
+            "WHERE namespace = ? AND item_id = ?",
+            (namespace, key),
+        ).fetchone()
+        return (row[0], json.loads(row[1])) if row else None
+
+    def save_shared_state(
+        self, namespace: str, key: str, data: dict[str, Any], *, expected_version: int
+    ) -> bool:
+        if expected_version == 0:
+            conn = self._get_conn()
+            cur = conn.execute(
+                "INSERT INTO shared_state (namespace, item_id, version, data) "
+                "VALUES (?, ?, 1, ?) ON CONFLICT (namespace, item_id) DO NOTHING",
+                (namespace, key, json.dumps(data)),
+            )
+            conn.commit()
+            return cur.rowcount == 1
+        conn = self._get_conn()
+        cur = conn.execute(
+            "UPDATE shared_state SET version = version + 1, data = ? "
+            "WHERE namespace = ? AND item_id = ? AND version = ?",
+            (json.dumps(data), namespace, key, expected_version),
+        )
+        conn.commit()
+        return cur.rowcount == 1
+
+    def delete_shared_state(self, namespace: str, key: str) -> bool:
+        conn = self._get_conn()
+        cur = conn.execute(
+            "DELETE FROM shared_state WHERE namespace = ? AND item_id = ?",
+            (namespace, key),
+        )
+        conn.commit()
+        return cur.rowcount == 1
+
+    def touch_shared_state(self, namespace: str, key: str) -> int:
+        conn = self._get_conn()
+        row = conn.execute(
+            "INSERT INTO shared_state (namespace, item_id, version, data) "
+            "VALUES (?, ?, 1, ?) ON CONFLICT (namespace, item_id) DO UPDATE "
+            "SET version = shared_state.version + 1 RETURNING version",
+            (namespace, key, json.dumps({})),
+        ).fetchone()
+        conn.commit()
+        return row[0]
+
+    def record_shared_event(
+        self, namespace: str, key: str, window_seconds: float
+    ) -> int:
+        now = time.time()
+        with self._write_transaction() as conn:
+            conn.execute(
+                "INSERT INTO shared_events (namespace, item_id, occurred_at) "
+                "VALUES (?, ?, ?)",
+                (namespace, key, now),
+            )
+            conn.execute(
+                "DELETE FROM shared_events WHERE namespace = ? AND item_id = ? "
+                "AND occurred_at <= ?",
+                (namespace, key, now - window_seconds),
+            )
+            return conn.execute(
+                "SELECT COUNT(*) FROM shared_events "
+                "WHERE namespace = ? AND item_id = ?",
+                (namespace, key),
+            ).fetchone()[0]
+
+    @contextlib.contextmanager
+    def _write_transaction(self) -> Generator[sqlite3.Connection]:
+        """Hold SQLite's write lock from the first read to the commit."""
+        conn = self._get_conn()
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            yield conn
+        except BaseException:
+            conn.rollback()
+            raise
+        conn.commit()
+
+    def append_linked(
+        self,
+        stream: LinkedStream,
+        namespace: str,
+        after: int,
+        build: Callable[[list[tuple[int, dict[str, Any]]]], dict[str, Any]],
+    ) -> int:
+        table, id_field = _LINKED_TABLES[stream]
+        with self._write_transaction() as conn:
+            data = build(self.load_linked_since(stream, namespace, after))
+            position = conn.execute(
+                f"INSERT INTO {table} (namespace, item_id, data, created_at) "  # noqa: S608 - constant table name
+                "VALUES (?, ?, ?, ?)",
+                (namespace, data.get(id_field, ""), json.dumps(data), time.time()),
+            ).lastrowid
+        assert position is not None
+        return position
+
+    def load_linked_since(
+        self, stream: LinkedStream, namespace: str, after: int
+    ) -> list[tuple[int, dict[str, Any]]]:
+        cursor = self._get_conn().execute(
+            f"SELECT seq, data FROM {_LINKED_TABLES[stream][0]} "  # noqa: S608 - constant table name
+            "WHERE namespace = ? AND seq > ? ORDER BY seq",
+            (namespace, after),
+        )
+        return [(row[0], json.loads(row[1])) for row in cursor.fetchall()]
+
+    def load_contract(self, broker_id: str, contract_id: str) -> dict[str, Any] | None:
+        conn = self._get_conn()
+        row = conn.execute(
+            "SELECT data FROM contracts WHERE namespace = ? AND item_id = ?",
+            (broker_id, contract_id),
+        ).fetchone()
+        return json.loads(row[0]) if row else None
+
+    def load_agent_contracts(
+        self, broker_id: str, agent_id: str
+    ) -> dict[str, dict[str, Any]]:
+        conn = self._get_conn()
+        cur = conn.execute(
+            "SELECT item_id, data FROM contracts WHERE namespace = ? "
+            "AND json_extract(data, '$.agent_id') = ?",
+            (broker_id, agent_id),
+        )
+        return {row[0]: json.loads(row[1]) for row in cur.fetchall()}
+
+    def update_contract_if_status(
+        self,
+        broker_id: str,
+        contract_id: str,
+        expected_status: str,
+        data: dict[str, Any],
+    ) -> bool:
+        conn = self._get_conn()
+        cur = conn.execute(
+            "UPDATE contracts SET data = ?, updated_at = ? "
+            "WHERE namespace = ? AND item_id = ? AND json_extract(data, '$.status') = ?",
+            (json.dumps(data), time.time(), broker_id, contract_id, expected_status),
+        )
+        conn.commit()
+        return cur.rowcount == 1
+
+    def load_baseline(
+        self, analyzer_id: str, actor_id: str, metric_name: str
+    ) -> dict[str, Any] | None:
+        conn = self._get_conn()
+        row = conn.execute(
+            "SELECT data FROM baselines "
+            "WHERE namespace = ? AND actor_id = ? AND metric_name = ?",
+            (analyzer_id, actor_id, metric_name),
+        ).fetchone()
+        return json.loads(row[0]) if row else None

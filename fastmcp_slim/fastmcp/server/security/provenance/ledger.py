@@ -18,7 +18,10 @@ from fastmcp.server.security.provenance.records import (
     ProvenanceRecord,
     hash_data,
 )
-from fastmcp.server.security.storage.backend import StorageBackend
+from fastmcp.server.security.storage.backend import (
+    StorageBackend,
+    shared_backend,
+)
 
 if TYPE_CHECKING:
     from fastmcp.server.security.alerts.bus import SecurityEventBus
@@ -85,6 +88,9 @@ class ProvenanceLedger:
     ) -> None:
         self.ledger_id = ledger_id
         self._backend = backend
+        # With a shared backend, position of the last entry held in memory.
+        self._shared = shared_backend(backend)
+        self._position = 0
         self._event_bus = event_bus
         self._scheme = scheme
         self._records: list[ProvenanceRecord] = []
@@ -105,25 +111,46 @@ class ProvenanceLedger:
 
     def _load_from_backend(self) -> None:
         """Load records from backend and rebuild index + Merkle tree."""
+        if self._shared is not None:
+            self._sync()
+            return
         if self._backend is None:
             return
+        self._ingest(
+            list(enumerate(self._backend.load_provenance_records(self.ledger_id), 1))
+        )
+
+    def _sync(self) -> None:
+        """Pick up records other server processes appended to this ledger."""
+        if self._shared is not None:
+            self._ingest(
+                self._shared.load_linked_since(
+                    "provenance", self.ledger_id, self._position
+                )
+            )
+
+    def _ingest(self, entries: list[tuple[int, dict[str, Any]]]) -> None:
+        """Index records that are already persisted."""
         from fastmcp.server.security.storage.serialization import (
             provenance_record_from_dict,
         )
 
-        raw_records = self._backend.load_provenance_records(self.ledger_id)
-        for i, data in enumerate(raw_records):
-            rec = provenance_record_from_dict(data)
-            self._records.append(rec)
-            self._record_index[rec.record_id] = i
-            record_hash = rec.compute_hash()
-            self._merkle_tree.add_leaf(record_hash)
-            if self._scheme is not None:
-                self._scheme.add_record_hash(record_hash)
-        # Recover the genesis hash from the first persisted record so
-        # subsequent verify_chain calls match what was written.
-        if self._records and self._genesis_hash is None:
-            self._genesis_hash = self._records[0].previous_hash
+        for position, data in entries:
+            self._index(provenance_record_from_dict(data))
+            self._position = position
+
+    def _index(self, record: ProvenanceRecord) -> None:
+        """Add a record to the in-memory chain, index, and Merkle tree."""
+        # Recover the genesis hash from the first record so subsequent
+        # verify_chain calls match what was written.
+        if not self._records and self._genesis_hash is None:
+            self._genesis_hash = record.previous_hash
+        self._record_index[record.record_id] = len(self._records)
+        self._records.append(record)
+        record_hash = record.compute_hash()
+        self._merkle_tree.add_leaf(record_hash)
+        if self._scheme is not None:
+            self._scheme.add_record_hash(record_hash)
 
     def _get_or_create_genesis_hash(self) -> str:
         """Return the per-ledger genesis nonce, generating one on first use."""
@@ -179,46 +206,52 @@ class ProvenanceLedger:
         input_hash = hash_data(input_data) if input_data is not None else ""
         output_hash = hash_data(output_data) if output_data is not None else ""
 
-        # Chain to previous record (or to the per-ledger genesis nonce
-        # for the very first record).
-        previous_hash = (
-            self._records[-1].compute_hash()
-            if self._records
-            else self._get_or_create_genesis_hash()
+        from fastmcp.server.security.storage.serialization import (
+            provenance_record_to_dict,
         )
 
-        entry = ProvenanceRecord(
-            action=action,
-            actor_id=actor_id,
-            resource_id=resource_id,
-            input_hash=input_hash,
-            output_hash=output_hash,
-            metadata=metadata or {},
-            previous_hash=previous_hash,
-            contract_id=contract_id,
-            session_id=session_id,
-        )
-
-        # Store and index
-        idx = len(self._records)
-        self._records.append(entry)
-        self._record_index[entry.record_id] = idx
-
-        # Add to Merkle tree (and scheme if configured)
-        record_hash = entry.compute_hash()
-        self._merkle_tree.add_leaf(record_hash)
-        if self._scheme is not None:
-            self._scheme.add_record_hash(record_hash)
-
-        # Persist to backend
-        if self._backend is not None:
-            from fastmcp.server.security.storage.serialization import (
-                provenance_record_to_dict,
+        def link() -> ProvenanceRecord:
+            # Chain to previous record (or to the per-ledger genesis nonce
+            # for the very first record).
+            return ProvenanceRecord(
+                action=action,
+                actor_id=actor_id,
+                resource_id=resource_id,
+                input_hash=input_hash,
+                output_hash=output_hash,
+                metadata=metadata or {},
+                previous_hash=(
+                    self._records[-1].compute_hash()
+                    if self._records
+                    else self._get_or_create_genesis_hash()
+                ),
+                contract_id=contract_id,
+                session_id=session_id,
             )
 
-            self._backend.append_provenance_record(
-                self.ledger_id, provenance_record_to_dict(entry)
+        if self._shared is not None:
+            # Catch up and link inside the backend's transaction, so records
+            # from several server processes form one chain instead of a fork.
+            built: list[ProvenanceRecord] = []
+
+            def build(missing: list[tuple[int, dict[str, Any]]]) -> dict[str, Any]:
+                self._ingest(missing)
+                built.append(link())
+                return provenance_record_to_dict(built[0])
+
+            position = self._shared.append_linked(
+                "provenance", self.ledger_id, self._position, build
             )
+            entry = built[0]
+            self._index(entry)
+            self._position = position
+        else:
+            entry = link()
+            self._index(entry)
+            if self._backend is not None:
+                self._backend.append_provenance_record(
+                    self.ledger_id, provenance_record_to_dict(entry)
+                )
 
         # Emit alert event
         if self._event_bus is not None:
@@ -255,6 +288,7 @@ class ProvenanceLedger:
 
     def get_record(self, record_id: str) -> ProvenanceRecord | None:
         """Look up a record by ID."""
+        self._sync()
         idx = self._record_index.get(record_id)
         if idx is None:
             return None
@@ -283,6 +317,7 @@ class ProvenanceLedger:
         Returns:
             List of matching records, most recent first.
         """
+        self._sync()
         results: list[ProvenanceRecord] = []
 
         for rec in reversed(self._records):
@@ -307,6 +342,7 @@ class ProvenanceLedger:
 
         Returns True if the chain is intact, False if tampered.
         """
+        self._sync()
         if not self._records:
             return True
 
@@ -331,6 +367,7 @@ class ProvenanceLedger:
 
     def verify_tree(self) -> bool:
         """Verify the Merkle tree integrity."""
+        self._sync()
         return self._merkle_tree.verify_tree()
 
     def get_proof(self, record_id: str) -> Any:
@@ -345,6 +382,7 @@ class ProvenanceLedger:
         Raises:
             KeyError: If record_id not found.
         """
+        self._sync()
         idx = self._record_index.get(record_id)
         if idx is None:
             raise KeyError(f"Record '{record_id}' not found in ledger")
@@ -353,16 +391,19 @@ class ProvenanceLedger:
     @property
     def root_hash(self) -> str:
         """Current Merkle root hash summarizing all records."""
+        self._sync()
         return self._merkle_tree.root_hash
 
     @property
     def record_count(self) -> int:
         """Total number of records in the ledger."""
+        self._sync()
         return len(self._records)
 
     @property
     def latest_record(self) -> ProvenanceRecord | None:
         """The most recently recorded entry."""
+        self._sync()
         return self._records[-1] if self._records else None
 
     def get_chain_digest(self) -> str:
@@ -371,6 +412,7 @@ class ProvenanceLedger:
         Returns the hash of the last record, which transitively
         depends on all previous records.
         """
+        self._sync()
         if not self._records:
             return "empty"
         return self._records[-1].compute_hash()
@@ -383,6 +425,7 @@ class ProvenanceLedger:
     @property
     def all_records(self) -> list[ProvenanceRecord]:
         """All records in insertion order (read-only copy)."""
+        self._sync()
         return list(self._records)
 
     def get_scheme_status(self) -> dict[str, Any]:
@@ -391,6 +434,7 @@ class ProvenanceLedger:
         Returns scheme-specific information (anchor status, tree stats, etc.)
         or basic Merkle tree info if no scheme is configured.
         """
+        self._sync()
         if self._scheme is not None:
             return self._scheme.get_status()
         return {
@@ -415,6 +459,7 @@ class ProvenanceLedger:
         Raises:
             KeyError: If the record is not found.
         """
+        self._sync()
         from fastmcp.server.security.provenance.export import VerificationBundle
 
         idx = self._record_index.get(record_id)
